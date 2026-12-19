@@ -162,6 +162,63 @@
     .player .score.negative { color: var(--shu); }
     .player .score small { font-size: 13px; font-weight: 700; opacity: .55; margin-left: 2px; }
     .player .diff { margin: 2px 0 0; font-size: 12px; color: rgba(28,36,32,.65); font-variant-numeric: tabular-nums; }
+    button.player {
+      display: block; width: 100%; border: 0; font: inherit; color: var(--ink);
+      text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent;
+    }
+    button.player:active { transform: translateY(1px); }
+    button.player:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { button.player:active { transform: none; } }
+    .tap-note { margin: 9px 0 0; text-align: center; color: var(--dim); font-size: 12.5px; font-weight: 700; }
+
+    /* reversal / defense conditions sheet */
+    .rev-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+    .rev-summary span {
+      background: rgba(20,83,45,.1); border: 1px solid rgba(20,83,45,.18);
+      border-radius: 999px; padding: 5px 11px; font-size: 13px; font-weight: 800;
+      font-variant-numeric: tabular-nums;
+    }
+    .rev-summary span.alert { background: rgba(199,62,46,.12); border-color: rgba(199,62,46,.35); color: var(--shu-dark); }
+    .rev-context { margin: 12px 0 0; font-size: 13px; line-height: 1.7; color: rgba(28,36,32,.78); }
+    .rev-banner {
+      margin: 12px 0 0; border-radius: 14px; padding: 11px 13px;
+      background: rgba(199,62,46,.1); border: 1px solid rgba(199,62,46,.35);
+      color: var(--shu-dark); font-size: 13.5px; font-weight: 800; line-height: 1.65;
+    }
+    .rev-opp { margin-top: 20px; }
+    .rev-opp h3 {
+      margin: 0 0 8px; font-size: 16px; display: flex; flex-wrap: wrap;
+      align-items: baseline; gap: 4px 10px; font-variant-numeric: tabular-nums;
+    }
+    .rev-opp h3 .vs { font-family: "Shippori Mincho B1", serif; }
+    .rev-opp h3 .gap { font-size: 13px; color: var(--shu); font-weight: 900; }
+    .rev-opp h3 .meta { font-size: 12.5px; color: rgba(28,36,32,.62); font-weight: 700; }
+    .rev-table-wrap { overflow: hidden; border-radius: 14px; border: 1px solid rgba(28,36,32,.16); }
+    table.rev { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 13px; font-variant-numeric: tabular-nums; }
+    table.rev th, table.rev td { padding: 9px 7px; vertical-align: top; text-align: left; }
+    table.rev thead th { background: rgba(20,83,45,.12); font-size: 12px; white-space: nowrap; }
+    table.rev th:nth-child(1) { width: 76px; }
+    table.rev th:nth-child(2) { width: 112px; }
+    table.rev tbody tr + tr td { border-top: 1px solid rgba(28,36,32,.12); }
+    table.rev td.method { font-weight: 900; white-space: nowrap; width: 72px; }
+    table.rev td.method .sub, table.rev .sub {
+      display: block; margin-top: 2px; font-size: 11.5px; font-weight: 500;
+      color: rgba(28,36,32,.65); line-height: 1.55; overflow-wrap: anywhere;
+      white-space: normal;
+    }
+    table.rev td.need { font-weight: 900; width: 104px; }
+    table.rev td.example { font-weight: 800; overflow-wrap: anywhere; }
+    table.rev td.unavailable { color: rgba(28,36,32,.62); font-weight: 700; line-height: 1.6; }
+    .rev-note { margin: 10px 0 0; font-size: 12.5px; line-height: 1.7; color: rgba(28,36,32,.72); }
+    .rev-notes { margin-top: 20px; border-top: 1px solid rgba(28,36,32,.15); padding-top: 6px; }
+    @media (max-width: 430px) {
+      table.rev { font-size: 12.5px; }
+      table.rev th, table.rev td { padding: 8px 5px; }
+      table.rev td.method { width: 62px; }
+      table.rev td.need { width: 92px; }
+      table.rev th:nth-child(1) { width: 66px; }
+      table.rev th:nth-child(2) { width: 104px; }
+    }
 
     .actions { display: flex; gap: 10px; margin-top: 14px; }
     .actions .record {
@@ -948,6 +1005,172 @@
           return 1 + scores.filter(function (other) { return other > s; }).length;
         });
       }
+      /* ---------- reversal / defense conditions ----------
+         For a tapped player, work out what a single winning hand needs
+         to overtake each player above them (or, for the leader, what an
+         opponent needs to overtake them). All amounts reuse paymentFor
+         and mirror computeHand exactly: ron gains ron + 300/honba + pot
+         while the loser pays ron + 300/honba; tsumo payers each pay
+         their base + 100/honba and the winner also collects the pot.
+         In a 3-player game only the two opponents pay a tsumo (the
+         usual tsumo-loss), exactly as computeHand scores it. A tie does
+         not count as overtaking, so every swing must EXCEED the gap.
+         When the tapped player is sitting out (5-player game) they
+         cannot win this hand, so conditions are computed for the hand
+         they return in: the current dealer becomes the next 抜け番 and
+         the tapped player comes back as a child. Honba/sticks are the
+         current values (the UI says so, since they may change). */
+      function handCandidates(isDealer, kiriage, type) {
+        // Standard fu values only, so the "smallest example hand" is a
+        // hand people actually aim for (no 1翻70符-style exotics).
+        // 20符 exists only as pinfu tsumo, 25符 only as chiitoitsu.
+        var fuRank = { 20: 5, 25: 2, 30: 0, 40: 1, 50: 3, 60: 4 };
+        var list = [];
+        function add(han, fu) {
+          list.push({
+            han: han,
+            fu: fu,
+            payment: paymentFor(han, fu || 30, isDealer, kiriage),
+            fuRank: fu == null ? 0 : fuRank[fu]
+          });
+        }
+        [1, 2, 3, 4].forEach(function (han) {
+          [20, 25, 30, 40, 50, 60].forEach(function (fu) {
+            if (type === 'ron' && fu === 20) return;
+            if (fu === 25 && han < (type === 'tsumo' ? 3 : 2)) return;
+            if (type === 'tsumo' && fu === 20 && han < 2) return;
+            add(han, fu);
+          });
+        });
+        [5, 6, 7, 8, 9, 10, 11, 12, 13, 26, 39].forEach(function (han) { add(han, null); });
+        return list;
+      }
+      function reversalPlan(config, state, meIdx) {
+        var n = config.playerCount;
+        var scores = state.scores;
+        var ranks = ranksOf(scores);
+        var sittingOut = meIdx === state.sittingOutIdx;
+        var effDealer = state.dealerIdx;
+        var effOut = state.sittingOutIdx;
+        if (sittingOut) {
+          effOut = state.dealerIdx;
+          do { effDealer = (effDealer + 1) % n; } while (effDealer === meIdx);
+        }
+        var honba = state.honba;
+        var sticks = state.sticks;
+        var pot = sticks * 1000;
+        var isDealer = meIdx === effDealer;
+        var active = activePlayers(n, effOut);
+        var isTop = ranks[meIdx] === 1;
+
+        /* Evaluate every candidate hand for `winnerIdx` winning by
+           `type` (ron from `loserIdx` when ron) against `rivalIdx`, and
+           return the smallest hand whose swing (winner's gain plus what
+           the rival pays) exceeds `gap`, or null if even a triple
+           yakuman is not enough. */
+        function smallestWin(winnerIdx, rivalIdx, type, loserIdx, gap) {
+          var winnerDealer = winnerIdx === effDealer;
+          var best = null;
+          handCandidates(winnerDealer, config.kiriage, type).forEach(function (cand) {
+            var gain, rivalPay = 0, payers = [];
+            if (type === 'ron') {
+              gain = cand.payment.ron + honba * 300 + pot;
+              if (rivalIdx === loserIdx) rivalPay = cand.payment.ron + honba * 300;
+              payers = [{ idx: loserIdx, amount: cand.payment.ron + honba * 300 }];
+            } else {
+              gain = pot;
+              active.forEach(function (idx) {
+                if (idx === winnerIdx) return;
+                var base = winnerDealer ? cand.payment.otherPay
+                  : idx === effDealer ? cand.payment.dealerPay : cand.payment.otherPay;
+                var amount = base + honba * 100;
+                payers.push({ idx: idx, amount: amount, dealer: idx === effDealer });
+                gain += amount;
+                if (idx === rivalIdx) rivalPay = amount;
+              });
+            }
+            var swing = gain + rivalPay;
+            if (swing <= gap) return;
+            var entry = {
+              han: cand.han, fu: cand.fu, payment: cand.payment,
+              winnerDealer: winnerDealer, gain: gain, rivalPay: rivalPay,
+              swing: swing, payers: payers
+            };
+            if (!best || swing < best.swing ||
+                (swing === best.swing && (cand.fuRank < best.fuRank ||
+                  (cand.fuRank === best.fuRank && cand.han < best.han)))) {
+              entry.fuRank = cand.fuRank;
+              best = entry;
+            }
+          });
+          return best;
+        }
+        function ronNeed(gap, direct) {
+          // Smallest ron (100-point units) whose swing exceeds the gap.
+          var raw = direct ? (gap - honba * 600 - pot) / 2 : gap - honba * 300 - pot;
+          return Math.floor(raw / 100) * 100 + 100;
+        }
+        function ronSafe(lead, direct) {
+          // Largest ron (100-point units) whose swing does not exceed
+          // the lead, i.e. the leader still stays ahead.
+          var raw = direct ? (lead - honba * 600 - pot) / 2 : lead - honba * 300 - pot;
+          return Math.floor(raw / 100) * 100;
+        }
+
+        var opponents = [];
+        for (var opp = 0; opp < n; opp++) {
+          if (opp === meIdx) continue;
+          var diff = scores[opp] - scores[meIdx];
+          if (isTop ? diff > 0 : diff < 0) continue;
+          var gap = Math.abs(diff);
+          var oppActive = active.indexOf(opp) >= 0;
+          var rows = [];
+          if (!isTop) {
+            // Chasing: I win, the opponent is the rival.
+            rows.push(oppActive
+              ? { kind: 'direct', available: true, need: ronNeed(gap, true),
+                  example: smallestWin(meIdx, opp, 'ron', opp, gap) }
+              : { kind: 'direct', available: false });
+            var others = active.filter(function (idx) { return idx !== meIdx && idx !== opp; });
+            rows.push({ kind: 'other', available: others.length > 0, others: others,
+              need: ronNeed(gap, false),
+              example: others.length ? smallestWin(meIdx, opp, 'ron', others[0], gap) : null });
+            rows.push({ kind: 'tsumo', available: true,
+              example: smallestWin(meIdx, opp, 'tsumo', null, gap) });
+          } else {
+            // Defending: the opponent wins, I am the rival. An opponent
+            // who is sitting out cannot win this hand at all.
+            var oppOthers = active.filter(function (idx) { return idx !== opp && idx !== meIdx; });
+            rows.push(oppActive
+              ? { kind: 'direct', available: true, safe: ronSafe(gap, true),
+                  example: smallestWin(opp, meIdx, 'ron', meIdx, gap) }
+              : { kind: 'direct', available: false });
+            rows.push(oppActive && oppOthers.length > 0
+              ? { kind: 'other', available: true, others: oppOthers, safe: ronSafe(gap, false),
+                  example: smallestWin(opp, meIdx, 'ron', oppOthers[0], gap) }
+              : { kind: 'other', available: false });
+            rows.push(oppActive
+              ? { kind: 'tsumo', available: true,
+                  example: smallestWin(opp, meIdx, 'tsumo', null, gap) }
+              : { kind: 'tsumo', available: false });
+          }
+          opponents.push({
+            idx: opp, diff: diff, gap: gap, rank: ranks[opp],
+            active: oppActive, rows: rows
+          });
+        }
+        // Closest opponent first: the next rank to chase, or the
+        // nearest challenger to defend against.
+        opponents.sort(function (a, b) { return a.gap - b.gap || a.idx - b.idx; });
+        return {
+          meIdx: meIdx, rank: ranks[meIdx], score: scores[meIdx],
+          isTop: isTop, isDealer: isDealer, sittingOut: sittingOut,
+          dealerIdx: state.dealerIdx, sittingOutIdx: state.sittingOutIdx,
+          effDealerIdx: effDealer, effOutIdx: effOut,
+          honba: honba, sticks: sticks, pot: pot,
+          opponents: opponents
+        };
+      }
       function handDescription(game, hand) {
         function name(idx) { return idx == null ? '' : (game.names[idx] || ''); }
         if (hand.type === 'ron') return name(hand.winnerIdx) + ' ロン（' + name(hand.loserIdx) + 'から） ' + hand.label;
@@ -978,6 +1201,7 @@
       var remoteGame = null;        // guest's latest snapshot from host
       var remoteHostName = '';
       var confirmUndo = false;
+      var reversalSheet = null;  // {gameId, playerIdx, signature} while open
       var prefs = { hostCode: '', hostName: '', guestName: '', hostKeys: {} };
       var inviteCode = '';   // room code from a participant link, if any
       var invitePub = '';    // host public key carried by that link
@@ -3061,6 +3285,10 @@
       function renderAll() {
         var guest = isGuestView();
         var game = currentGame();
+        if (reversalSheet && (!game || game.id !== reversalSheet.gameId ||
+            (!guest && hostScreen !== 'game'))) {
+          closeSheet();
+        }
         // Room panel role text
         if (session) {
           els.roomRoleText.textContent = session.role === 'host' ? 'ホストとして共有中' : '参加者（閲覧専用）';
@@ -3241,19 +3469,27 @@
           var badge = finished && game.playerCount === 5
             ? String(ranks[idx])
             : seatWind(idx, state.dealerIdx, game.playerCount, state.sittingOutIdx);
-          html += '<article class="player tile-face' +
-            (game.playerCount === 5 && position === 4 ? ' wide' : '') +
-            (isOut ? ' out' : '') + (isTop && topCount === 1 ? ' top' : '') + '">' +
-            '<div class="player-top"><span class="wind' + (isDealer ? ' dealer' : isOut ? ' out' : '') +
+          var cardInner =
+            '<span class="player-top" style="display:flex"><span class="wind' + (isDealer ? ' dealer' : isOut ? ' out' : '') +
             '" aria-label="' + (isOut ? '抜け番' : badge + '家') + '">' + badge + '</span>' +
             '<span class="rank' + (isTop ? ' top' : '') + '">' + ranks[idx] + '位' +
-            (isDealer ? '・親' : isOut ? '・抜け番' : '') + '</span></div>' +
-            '<p class="name">' + esc(game.names[idx]) + '</p>' +
-            '<p class="score' + (score < 0 ? ' negative' : '') + '">' + fmtPoints(score) + '<small>点</small></p>' +
-            '<p class="diff">' + (isOut ? 'この局はお休み' : isTop ? 'トップ' : 'トップまで ' + fmtPoints(leader - score) + '点') + '</p>' +
-            '</article>';
+            (isDealer ? '・親' : isOut ? '・抜け番' : '') + '</span></span>' +
+            '<span class="name" style="display:block">' + esc(game.names[idx]) + '</span>' +
+            '<span class="score' + (score < 0 ? ' negative' : '') + '" style="display:block">' + fmtPoints(score) + '<small>点</small></span>' +
+            '<span class="diff" style="display:block">' + (isOut ? 'この局はお休み' : isTop ? 'トップ' : 'トップまで ' + fmtPoints(leader - score) + '点') + '</span>';
+          var cardClass = 'player tile-face' +
+            (game.playerCount === 5 && position === 4 ? ' wide' : '') +
+            (isOut ? ' out' : '') + (isTop && topCount === 1 ? ' top' : '');
+          html += finished
+            ? '<article class="' + cardClass + '">' + cardInner + '</article>'
+            : '<button type="button" class="' + cardClass + '" data-player-idx="' + idx + '" ' +
+              'aria-label="' + esc(game.names[idx]) + 'さんの' + (isTop ? '防衛条件' : '逆転条件') + 'を見る">' +
+              cardInner + '</button>';
         });
         html += '</section>';
+        if (!finished) {
+          html += '<p class="tap-note">プレイヤーをタップすると逆転条件（トップは防衛条件）が見られます</p>';
+        }
 
         // actions / settlement
         if (!finished) {
@@ -3333,6 +3569,21 @@
         html += '</section>';
 
         els.gameScreen.innerHTML = html;
+        // Tapping a player opens their reversal/defense conditions.
+        // Available to the host and to guests (view-only) alike.
+        els.gameScreen.querySelectorAll('[data-player-idx]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            openReversal(game, Number(btn.getAttribute('data-player-idx')));
+          });
+        });
+        // If the conditions sheet is open and the table changed under
+        // it (a guest receiving a new hand, say), refresh it in place.
+        if (reversalSheet && reversalSheet.gameId === game.id) {
+          if (finished) closeSheet();
+          else if (reversalSheet.signature !== reversalSignature(game, state)) {
+            openReversal(game, reversalSheet.playerIdx, true);
+          }
+        }
         els.gameScreen.querySelectorAll('[data-copy-settlement]').forEach(function (btn) {
           btn.addEventListener('click', function () {
             copyText(settlementCopyText(game, state.scores, state.sticks), '精算結果をコピーしました');
@@ -3535,10 +3786,203 @@
         });
         return overlay;
       }
-      function closeSheet() { els.sheetRoot.innerHTML = ''; }
+      function closeSheet() { els.sheetRoot.innerHTML = ''; reversalSheet = null; }
       document.addEventListener('keydown', function (e) {
         if (e.key === 'Escape' && els.sheetRoot.firstChild) closeSheet();
       });
+
+      /* Reversal / defense conditions for one tapped player. Pure
+         calculation lives in reversalPlan(); this only renders it. */
+      function reversalSignature(game, state) {
+        return [game.id, game.status, state.scores.join(','), state.dealerIdx,
+          state.sittingOutIdx, state.honba, state.sticks, game.kiriage].join('|');
+      }
+      function openReversal(game, playerIdx, keepScroll) {
+        if (game.status === 'finished') return;
+        var config = configOf(game);
+        var state = replay(config, game.hands);
+        var plan = reversalPlan(config, state, playerIdx);
+        var meName = game.names[playerIdx];
+        var title = plan.isTop ? '防衛条件' : '逆転条件';
+        var prevSheet = keepScroll ? els.sheetRoot.querySelector('.sheet') : null;
+        var scrollTop = prevSheet ? prevSheet.scrollTop : 0;
+
+        function name(idx) { return esc(game.names[idx]); }
+        function breakdown(example) {
+          var parts = example.payers.map(function (p) {
+            return (p.dealer ? '親' : '') + name(p.idx) + ' ' + fmtPoints(p.amount);
+          });
+          if (plan.pot > 0) parts.push('供託+' + fmtPoints(plan.pot));
+          return '支払い：' + parts.join('・') + (plan.honba > 0 ? '（本場分込み）' : '');
+        }
+        function afterText(oppIdx, example) {
+          var meAfter = plan.isTop
+            ? state.scores[playerIdx] - example.rivalPay
+            : state.scores[playerIdx] + example.gain;
+          var oppAfter = plan.isTop
+            ? state.scores[oppIdx] + example.gain
+            : state.scores[oppIdx] - example.rivalPay;
+          return '→ ' + name(playerIdx) + ' ' + fmtPoints(meAfter) +
+            '／' + name(oppIdx) + ' ' + fmtPoints(oppAfter);
+        }
+        function methodCell(row) {
+          var label = row.kind === 'direct' ? '直撃ロン'
+            : row.kind === 'other' ? '他家ロン' : 'ツモ';
+          var sub = '';
+          if (row.kind === 'direct') sub = plan.isTop ? '自分が放銃' : '相手から直接';
+          else if (row.kind === 'other' && row.others) {
+            sub = row.others.map(function (idx) { return name(idx); }).join('・') + 'から';
+          } else if (row.kind === 'tsumo' && plan.isTop) sub = '相手のツモ';
+          return '<td class="method">' + label +
+            (sub ? '<span class="sub">' + sub + '</span>' : '') + '</td>';
+        }
+        function rowHtml(opp, row) {
+          var ex = row.example;
+          if (!row.available) {
+            var reason = row.kind === 'direct'
+              ? (plan.sittingOut
+                  ? '次に打てる局は相手が抜け番のため直撃できません'
+                  : '今局は相手が抜け番のため直撃できません')
+              : 'この組み合わせでは和了できません';
+            return '<tr>' + methodCell(row) +
+              '<td class="unavailable" colspan="2">' + reason + '</td></tr>';
+          }
+          if (!ex) {
+            return '<tr>' + methodCell(row) +
+              '<td class="unavailable" colspan="2">' +
+              (plan.isTop ? 'トリプル役満でも逆転されません' : '1回の和了では届きません') +
+              '</td></tr>';
+          }
+          var exampleLabel = paymentLabel(row.kind === 'tsumo' ? 'tsumo' : 'ron',
+            ex.han, ex.fu, ex.payment, ex.winnerDealer);
+          var needHtml;
+          if (row.kind === 'tsumo') {
+            needHtml = plan.isTop
+              ? '相手の取り分 ' + fmtPoints(ex.gain) + '点以上で逆転'
+              : '取り分 ' + fmtPoints(ex.gain) + '点以上';
+            needHtml += '<span class="sub">' + breakdown(ex) + '</span>';
+            if (!plan.isTop && !opp.active) {
+              needHtml += '<span class="sub">相手は抜け番で支払いなし</span>';
+            }
+          } else if (!plan.isTop) {
+            var myMinRon = plan.isDealer ? 1500 : 1000;
+            needHtml = row.need <= myMinRon
+              ? '点数不問<span class="sub">最小のロンで逆転</span>'
+              : fmtPoints(row.need) + '点以上<span class="sub">ロン点数' +
+                (plan.honba > 0 || plan.pot > 0
+                  ? '（取り分 ' + fmtPoints(ex.gain) + '点）' : '') + '</span>';
+          } else {
+            var oppDealer = opp.idx === plan.effDealerIdx;
+            var oppMinRon = oppDealer ? 1500 : 1000;
+            var oppYakumanRon = oppDealer ? 48000 : 32000;
+            needHtml = row.safe < oppMinRon
+              ? '最小のロンでも逆転'
+              : row.safe >= oppYakumanRon
+                ? '役満でも維持<span class="sub">' + fmtPoints(oppYakumanRon) + '点以下なら安全</span>'
+                : fmtPoints(row.safe) + '点以下なら維持';
+          }
+          return '<tr>' + methodCell(row) +
+            '<td class="need">' + needHtml + '</td>' +
+            '<td class="example">' + (plan.isTop ? '逆転例：' : '') + esc(exampleLabel) +
+            '<span class="sub">' + afterText(opp.idx, ex) + '</span></td></tr>';
+        }
+
+        var statusChip = plan.sittingOut
+          ? '<span class="alert">抜け番中</span>'
+          : '<span>' + (plan.isDealer
+              ? '親'
+              : seatWind(playerIdx, state.dealerIdx, game.playerCount, state.sittingOutIdx) + '家・子') + '</span>';
+        var html =
+          '<div class="sheet-head"><div><h2>' + name(playerIdx) + 'さんの' + title + '</h2>' +
+          '<p class="sub">' + (plan.isTop
+            ? '相手の1回の和了でトップを抜かれる条件です。'
+            : '自分より上の相手を、1回の和了で抜く条件です。') + '</p></div>' +
+          '<button type="button" class="close-btn" data-close aria-label="閉じる">×</button></div>' +
+          '<div class="rev-summary">' +
+          '<span>' + plan.rank + '位</span>' +
+          '<span>' + fmtPoints(plan.score) + '点</span>' + statusChip +
+          '<span>' + roundLabel(state.roundIndex, game.playerCount) +
+          (plan.honba > 0 ? ' ' + plan.honba + '本場' : '') + '</span>' +
+          (plan.sticks > 0 ? '<span>供託' + plan.sticks + '本</span>' : '') +
+          '<span>' + (game.kiriage ? '切り上げ満貫あり' : '切り上げ満貫なし') + '</span>' +
+          '</div>';
+        if (plan.sittingOut) {
+          html += '<p class="rev-banner">今局は抜け番のため和了できません。下の条件は次に打てる局' +
+            '（親：' + name(plan.effDealerIdx) + 'さん、抜け番：' + name(plan.effOutIdx) +
+            'さん、自分は子）で、現在の点差・本場・供託のまま計算しています。' +
+            '本場・供託が変われば必要点も変わります。</p>';
+        }
+        var contextParts = [];
+        if (plan.honba > 0) {
+          contextParts.push(plan.honba + '本場（ロン+' + fmtPoints(plan.honba * 300) +
+            '点／ツモは各+' + fmtPoints(plan.honba * 100) + '点）');
+        }
+        if (plan.sticks > 0) {
+          contextParts.push('供託' + plan.sticks + '本（和了で+' + fmtPoints(plan.pot) + '点回収）');
+        }
+        html += '<p class="rev-context">' + (contextParts.length
+          ? contextParts.join('・') + '。必要点はこれらを差し引いて計算しています。'
+          : '本場・供託はありません。') + '</p>';
+
+        plan.opponents.forEach(function (opp) {
+          var oppMeta = opp.rank + '位・' + fmtPoints(state.scores[opp.idx]) + '点' +
+            (opp.idx === state.dealerIdx ? '・親' : opp.idx === state.sittingOutIdx ? '・抜け番' : '');
+          var gapLabel = plan.isTop
+            ? (opp.gap > 0 ? fmtPoints(opp.gap) + '点リード' : '同点トップ')
+            : (opp.diff > 0 ? fmtPoints(opp.diff) + '点差' : '同点');
+          html += '<section class="rev-opp"><h3><span class="vs">vs ' + name(opp.idx) +
+            'さん</span><span class="gap">' + gapLabel + '</span>' +
+            '<span class="meta">' + oppMeta + '</span></h3>';
+          if (plan.isTop && plan.sittingOut) {
+            html += '<p class="rev-note" style="margin:0 0 8px">今局（抜け番中）は、' +
+              (opp.gap === 0
+                ? '相手が和了すれば抜かれます'
+                : '相手の和了取り分が' + fmtPoints(Math.floor(opp.gap / 100) * 100 + 100) +
+                  '点以上だと抜かれます') +
+              '（直撃は受けません）。</p>';
+          }
+          if (plan.isTop && !opp.active) {
+            html += '<p class="rev-note" style="margin:0">' +
+              (plan.sittingOut
+                ? '次に打てる局は相手が抜け番のため、相手の和了で抜かれることはありません。'
+                : '今局は相手が抜け番のため、相手の和了で抜かれることはありません。') +
+              '</p></section>';
+            return;
+          }
+          html += '<div class="rev-table-wrap"><table class="rev"><thead><tr>' +
+            '<th>方法</th><th>' + (plan.isTop ? '抜かれる条件' : '必要な点数') + '</th>' +
+            '<th>最小の手の例</th></tr></thead><tbody>' +
+            opp.rows.map(function (row) { return rowHtml(opp, row); }).join('') +
+            '</tbody></table></div></section>';
+        });
+
+        html += '<div class="rev-notes">' +
+          '<p class="rev-note">' + (plan.isTop
+            ? '同点に並ばれるだけなら1位のままです（ウマ・オカは分け合います）。表は「抜かれる」条件です。'
+            : '同点では抜いたことにならないため、点差を「超える」条件で計算しています。') + '</p>' +
+          '<p class="rev-note">' + (plan.isTop
+            ? '相手だけがリーチして和了しても、リーチ棒は回収されるため表の条件は変わりません。' +
+              '自分がリーチしていた場合は、その1,000点も相手に渡るため表より厳しくなります。'
+            : '自分がリーチしても、リーチ棒は和了時に回収できるため必要点は変わりません。' +
+              '相手もリーチしていれば、その1,000点も回収できて条件は少し緩くなります。') + '</p>' +
+          (game.playerCount === 3
+            ? '<p class="rev-note">三麻のツモは2人から受け取る合計です。' +
+              'ロンより合計が少なくなるツモ損も、そのまま計算しています。</p>'
+            : '') +
+          '<p class="rev-note">「最小の手の例」は標準的な翻・符の目安で、切り上げ満貫の設定を反映しています。</p>' +
+          '</div>';
+
+        var overlay = openSheet(html, meName + 'さんの' + title);
+        reversalSheet = {
+          gameId: game.id, playerIdx: playerIdx,
+          signature: reversalSignature(game, state)
+        };
+        overlay.querySelector('[data-close]').addEventListener('click', closeSheet);
+        if (keepScroll) {
+          var sheet = overlay.querySelector('.sheet');
+          if (sheet) sheet.scrollTop = scrollTop;
+        }
+      }
 
       function openSettings(game) {
         var draft = {
