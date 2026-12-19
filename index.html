@@ -365,7 +365,7 @@
             </li>
             <li id="stepRelay" data-state="pending">
               <span class="step-icon">2</span>
-              <div><div class="step-title">シグナリング（Nostrリレー）接続</div><div class="step-detail" id="stepRelayDetail">部屋を開くと接続します</div></div>
+              <div><div class="step-title">シグナリング接続（Nostrリレー＋HTTPS中継）</div><div class="step-detail" id="stepRelayDetail">部屋を開くと接続します</div></div>
             </li>
             <li id="stepDiscover" data-state="pending">
               <span class="step-icon">3</span>
@@ -445,7 +445,7 @@
           </ol>
           <p class="hint">別端末が手元にないときは、同じ端末でこのページをもう1つのタブ（または別ブラウザ）で開き、そちらを参加者にして確認できます。ただし回線越し（別ネットワーク間）の確認にはならないので、最終的にはスマホとPCなど別端末でも試してください。</p>
           <p class="foot-note">
-            構成: 接続の仲介（シグナリング）は公開Nostrリレー（WebSocket）と、代替経路としてntfy.shへのHTTPSポーリングを併用します。どちらか片方でも通れば相手を発見できます。点数データはWebRTC DataChannelで端末間を直接流れ、厳しいNAT向けに公開TURNサーバーもフォールバックに入っています。仲介サーバーには暗号化された接続情報しか渡りません。両経路とも遮断される表示環境では接続できないため、その場合は「接続ステップ」とログの診断結果を確認してください。
+            構成: 接続の仲介（シグナリング）は公開Nostrリレー（WebSocket）を使い、点数データはまずWebRTC DataChannelで端末間を直接送ります。同じWi-FiでもAP分離（プライバシーセパレーター）・mDNS名の解決失敗・NATヘアピン不可・ファイアウォールで直接接続できないことがあるため、その場合は暗号化した点数表をHTTPS中継（ntfy.sh）経由で同期します（反映まで数秒）。TURN中継（staticauth.openrelay.metered.caの時限認証）も併用しますが、割当が取れるかは回線次第です。仲介・中継サーバーには暗号化された情報しか渡りません。外部接続が両方とも遮断される表示環境では接続できないため、その場合は「接続ステップ」とログの診断結果を確認してください。
           </p>
         </section>
       </div>
@@ -475,18 +475,51 @@
         'wss://nostr.sathoarder.com',
         'wss://relay.guggero.org'
       ];
-      // Public TURN fallback (Open Relay Project) for strict NAT / CGNAT where
-      // direct ICE fails. Only used when direct candidates cannot connect.
-      var TURN_SERVERS = [{
-        urls: [
-          'turn:openrelay.metered.ca:80',
-          'turn:openrelay.metered.ca:443',
-          'turn:openrelay.metered.ca:443?transport=tcp',
-          'turns:openrelay.metered.ca:443?transport=tcp'
-        ],
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-      }];
+      // STUN servers for srflx candidates. Trystero has defaults, but listing
+      // them explicitly keeps host/guest symmetric and diagnosable.
+      var STUN_SERVERS = [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:stun.cloudflare.com:3478' }
+      ];
+      // TURN fallback for networks where direct ICE cannot connect (AP/client
+      // isolation on the same Wi-Fi, mDNS host candidates that the peer cannot
+      // resolve, no NAT hairpinning, strict NAT, UDP blocked...).
+      // The old static openrelay.metered.ca credentials
+      // (openrelayproject/openrelayproject) are dead: that hostname is parked
+      // and no relay candidates are allocated anymore, which is exactly what
+      // the 2026-12-20 diagnostic log showed (host+srflx only, no relay).
+      // Metered's currently documented no-signup path is the coturn
+      // time-limited credential scheme on staticauth.openrelay.metered.ca
+      // with the published shared secret below, so credentials are minted in
+      // the browser at join time. It is best-effort: if it does not allocate,
+      // the HTTPS relay channel further down still syncs the scoreboard.
+      var TURN_HOST = 'staticauth.openrelay.metered.ca';
+      var TURN_SECRET = 'openrelayprojectsecret';
+      function generateTurnServers() {
+        if (!crypto.subtle) return Promise.resolve([]);
+        var expiry = Math.floor(Date.now() / 1000) + 6 * 3600;
+        var username = expiry + ':mahjong';
+        return crypto.subtle.importKey('raw', new TextEncoder().encode(TURN_SECRET),
+          { name: 'HMAC', hash: 'SHA-1' }, false, ['sign'])
+          .then(function (key) {
+            return crypto.subtle.sign('HMAC', key, new TextEncoder().encode(username));
+          })
+          .then(function (sig) {
+            var credential = btoa(String.fromCharCode.apply(null, Array.from(new Uint8Array(sig))));
+            return [{
+              urls: [
+                'turn:' + TURN_HOST + ':80',
+                'turn:' + TURN_HOST + ':443',
+                'turn:' + TURN_HOST + ':443?transport=tcp',
+                'turns:' + TURN_HOST + ':443?transport=tcp'
+              ],
+              username: username,
+              credential: credential
+            }];
+          })
+          .catch(function () { return []; });
+      }
 
       function $(id) { return document.getElementById(id); }
       var els = {
@@ -547,7 +580,7 @@
         body.textContent = msg;
         li.appendChild(t); li.appendChild(body);
         els.log.appendChild(li);
-        while (els.log.children.length > 80) els.log.removeChild(els.log.firstChild);
+        while (els.log.children.length > 160) els.log.removeChild(els.log.firstChild);
         els.log.scrollTop = els.log.scrollHeight;
       }
       function setStatus(text, kind) {
@@ -691,8 +724,19 @@
         if (!session) return;
         var entries = [];
         session.profiles.forEach(function (profile, userId) {
-          entries.push({ userId: userId, name: profile.name, role: profile.role });
+          entries.push({ userId: userId, name: profile.name, role: profile.role, via: 'p2p' });
         });
+        // Peers known only through the HTTPS relay channel (ICE failed or
+        // still connecting). Skip ones already represented by a P2P profile
+        // with the same name+role so nobody is listed twice.
+        if (session.fallback) {
+          var now = Date.now();
+          session.fallback.presence.forEach(function (p, id) {
+            if (now - p.lastSeen > 420000) return;
+            var dup = entries.some(function (e) { return e.name === p.name && e.role === p.role; });
+            if (!dup) entries.push({ userId: 'relay:' + id, name: p.name, role: p.role, via: 'relay' });
+          });
+        }
         if (!entries.some(function (e) { return e.userId === session.selfUserId; })) {
           entries.unshift({ userId: session.selfUserId || 'self', name: session.displayName, role: session.role });
         }
@@ -704,7 +748,8 @@
           var li = document.createElement('li');
           var badge = document.createElement('span');
           badge.className = 'badge' + (entry.role === 'host' ? '' : ' guest');
-          badge.textContent = entry.role === 'host' ? 'ホスト' : '参加者';
+          badge.textContent = (entry.role === 'host' ? 'ホスト' : '参加者') +
+            (entry.via === 'relay' ? '・中継' : '');
           var who = document.createElement('span');
           who.className = 'who'; who.textContent = entry.name || '名無し';
           li.appendChild(badge); li.appendChild(who);
@@ -715,7 +760,7 @@
           }
           els.participants.appendChild(li);
         });
-        var peerCount = (session.room ? Object.keys(session.room.getPeers()).length : 0) + fallbackOpenCount();
+        var peerCount = entries.filter(function (e) { return e.userId !== session.selfUserId; }).length;
         els.metaPeers.textContent = peerCount + '人';
       }
       function markSync(label) {
@@ -741,9 +786,14 @@
         };
         var peerCount = Object.keys(session.room.getPeers()).length;
         var fbCount = fallbackSend({ type: 'state', payload: payload }, targetPeerId);
+        // Also publish through the encrypted HTTPS relay channel. This is
+        // the path that still delivers the scoreboard when ICE cannot
+        // connect at all (AP isolation, mDNS resolution failure, strict
+        // NAT, dead TURN...). Throttled inside relayPublishState.
+        var relayQueued = relayPublishState(payload);
         var options = targetPeerId ? { target: targetPeerId } : undefined;
         session.scoreAction.send(payload, options).then(function () {
-          if (peerCount > 0 || fbCount > 0 || targetPeerId) {
+          if (peerCount > 0 || fbCount > 0 || relayQueued || targetPeerId) {
             log('点数表を送信しました（#' + payload.seq + '）');
             markSync('送信');
           } else {
@@ -781,21 +831,25 @@
           fbSt.className = session.fallback.pollOk ? 'st-open' : (session.fallback.pollError ? 'st-closed' : 'st-busy');
           fbSt.textContent = '[' + (session.fallback.pollOk ? '接続OK' : (session.fallback.pollError ? 'エラー' : '接続中')) + '] ';
           fbLi.appendChild(fbSt);
-          fbLi.appendChild(document.createTextNode('ntfy.sh（HTTPSポーリング代替経路）'));
+          fbLi.appendChild(document.createTextNode(
+            'ntfy.sh（HTTPS中継・' + (session.fallback.mode === 'poll' ? 'ポーリング' : 'ストリーミング') +
+            '／送信' + session.fallback.publishCount + '回）'));
           els.relayList.appendChild(fbLi);
         }
         session.relayOpen = open;
         if (open > 0) {
           session.relayEverOpen = true;
           setStep(els.stepRelay, els.stepRelayDetail, 'ok',
-            'Nostrリレー ' + open + '/' + RELAYS.length + ' 本に接続中（仲介のみ・点数は通りません）');
+            'Nostrリレー ' + open + '/' + RELAYS.length + ' 本に接続中（仲介のみ・点数は通りません）' +
+            (session.fallback && session.fallback.pollOk ? '＋HTTPS中継OK' : ''));
           if (!session.relayOk) { session.relayOk = true; log('シグナリング用リレーに接続しました（' + open + '本）', 'good'); }
         } else if (Date.now() - session.startedAt > 10000) {
-          setStep(els.stepRelay, els.stepRelayDetail, 'warn',
-            'どのリレーにもつながっていません。外部WebSocketがこの表示環境（CSP/サンドボックス）や回線で遮断されている可能性があります');
+          setStep(els.stepRelay, els.stepRelayDetail, session.fallback && session.fallback.pollOk ? 'warn' : 'warn',
+            'Nostrリレーにはつながっていません（外部WebSocket遮断の可能性）' +
+            (session.fallback && session.fallback.pollOk ? 'が、HTTPS中継経路は使えます' : '。HTTPS中継経路の状態も確認してください'));
           if (!session.relayBlockLogged) {
             session.relayBlockLogged = true;
-            log('10秒経ってもリレー0本。外部WebSocket遮断の疑いが強いです。HTTPS代替経路（ntfy.sh）の状態も確認してください', 'err');
+            log('10秒経ってもリレー0本。外部WebSocket遮断の疑いが強いです。HTTPS中継経路（ntfy.sh）の状態も確認してください', 'err');
           }
         } else {
           setStep(els.stepRelay, els.stepRelayDetail, 'busy', 'リレーへ接続中…（' + open + '/' + RELAYS.length + '）');
@@ -803,14 +857,45 @@
       }
 
       function markDiscovered(detail) {
-        if (!session || session.discovered) return;
-        session.discovered = true;
-        setStep(els.stepDiscover, els.stepDiscoverDetail, 'ok', detail);
-        log('相手端末を発見しました: ' + detail, 'good');
+        if (!session) return;
+        if (!session.discovered) {
+          session.discovered = true;
+          setStep(els.stepDiscover, els.stepDiscoverDetail, 'ok', detail);
+          log('相手端末を発見しました: ' + detail, 'good');
+        }
+        updateSessionStatus();
       }
       function markPeerConnected(detail) {
         markDiscovered(detail);
+        session.iceFailed = false;
         setStep(els.stepPeer, els.stepPeerDetail, 'ok', detail);
+        updateSessionStatus();
+      }
+      // ICE could not connect. If the HTTPS relay channel is already
+      // carrying the scoreboard, say so instead of leaving a bare failure:
+      // the sync works, only the direct path is unavailable.
+      function markIceFailed(detail) {
+        if (!session) return;
+        session.iceFailed = true;
+        if (relaySyncActive()) {
+          setStep(els.stepPeer, els.stepPeerDetail, 'warn',
+            '直接接続（ICE）は失敗しましたが、HTTPS中継経由で点数を同期しています（反映まで数秒）');
+        } else {
+          setStep(els.stepPeer, els.stepPeerDetail, 'warn', detail);
+        }
+        updateSessionStatus();
+      }
+      function relaySyncActive() {
+        if (!session) return false;
+        if (session.role === 'guest') return session.gotStateViaRelay;
+        return session.ackViaRelay || (session.relayGuestSeenAt > 0 && session.relayStateSentAt > 0);
+      }
+      function refreshPeerStepAfterRelay() {
+        if (session && session.iceFailed && relaySyncActive()) {
+          setStep(els.stepPeer, els.stepPeerDetail, 'warn',
+            '直接接続（ICE）は失敗しましたが、HTTPS中継経由で点数を同期しています（反映まで数秒）');
+        }
+        updateSessionStatus();
       }
 
       /* ---------- environment probes ---------- */
@@ -823,30 +908,6 @@
           ' / WebRTC=' + (window.RTCPeerConnection ? 'あり' : 'なし') +
           ' / WebSocket=' + (window.WebSocket ? 'あり' : 'なし'));
       }
-      function probeWebSocket() {
-        if (!window.WebSocket) { log('WebSocket APIがありません', 'err'); return; }
-        var t0 = Date.now();
-        var done = false;
-        var ws;
-        try { ws = new WebSocket(RELAYS[0]); } catch (e) {
-          log('WebSocket直接プローブ失敗（生成時）: ' + e.message, 'err');
-          return;
-        }
-        var timer = setTimeout(function () {
-          if (done) return; done = true;
-          log('WebSocket直接プローブ: 6秒で応答なし（' + relayHost(RELAYS[0]) + '）。外部wss遮断の疑い', 'err');
-          try { ws.close(); } catch (e) {}
-        }, 6000);
-        ws.onopen = function () {
-          if (done) return; done = true; clearTimeout(timer);
-          log('WebSocket直接プローブOK: ' + relayHost(RELAYS[0]) + ' に ' + (Date.now() - t0) + 'ms で接続', 'good');
-          try { ws.close(); } catch (e) {}
-        };
-        ws.onerror = function () {
-          if (done) return; done = true; clearTimeout(timer);
-          log('WebSocket直接プローブ失敗: ' + relayHost(RELAYS[0]) + '（' + (Date.now() - t0) + 'ms）。CSP等で外部wssが遮断されている可能性', 'err');
-        };
-      }
       function probeFetch() {
         if (!window.fetch) { log('fetch APIがありません', 'err'); return; }
         var t0 = Date.now();
@@ -857,17 +918,45 @@
           log('HTTPS fetchプローブ失敗: ' + (err && err.message) + '（' + (Date.now() - t0) + 'ms）。外部HTTPSも遮断されている可能性', 'err');
         });
       }
+      /* ---------- ICE candidate diagnostics ----------
+         Same-Wi-Fi ICE failures are usually one of: AP/client isolation
+         (プライバシーセパレーター), mDNS-obfuscated host candidates the
+         peer cannot resolve, no NAT hairpinning for srflx pairs, PC
+         firewall dropping inbound UDP, or a dead TURN server (no relay
+         candidates). The summaries below make those distinguishable from
+         the log alone. */
+      function parseCandidate(text) {
+        // candidate:<foundation> <component> <protocol> <priority> <address> <port> typ <type> ...
+        var m = /^candidate:\S+ \d+ (\w+) \d+ (\S+) \d+ typ (\w+)/.exec(text || '');
+        if (!m) return null;
+        return { protocol: m[1].toLowerCase(), address: m[2], type: m[3] };
+      }
+      function candidateSummary(list) {
+        var byType = {}, mdns = 0, v4 = 0, v6 = 0, protos = {};
+        list.forEach(function (c) {
+          byType[c.type] = (byType[c.type] || 0) + 1;
+          protos[c.protocol] = (protos[c.protocol] || 0) + 1;
+          if (/\.local$/i.test(c.address)) mdns += 1;
+          else if (c.address.indexOf(':') >= 0) v6 += 1;
+          else v4 += 1;
+        });
+        var parts = ['host', 'srflx', 'prflx', 'relay'].map(function (t) {
+          return t + '×' + (byType[t] || 0);
+        });
+        var extra = [];
+        if (mdns) extra.push('mDNS名×' + mdns);
+        if (v4) extra.push('IPv4×' + v4);
+        if (v6) extra.push('IPv6×' + v6);
+        Object.keys(protos).forEach(function (p) { extra.push(p + '×' + protos[p]); });
+        return parts.join(' ') + (extra.length ? '（' + extra.join(' / ') + '）' : '');
+      }
       function probeIce() {
         if (!window.RTCPeerConnection) return;
-        var types = {};
+        var turnServers = (session && session.turnServers) || [];
+        var found = [];
         var pc;
         try {
-          pc = new RTCPeerConnection({
-            iceServers: [
-              { urls: 'stun:stun.l.google.com:19302' },
-              { urls: 'stun:stun.cloudflare.com:3478' }
-            ].concat(TURN_SERVERS)
-          });
+          pc = new RTCPeerConnection({ iceServers: STUN_SERVERS.concat(turnServers) });
         } catch (e) {
           log('ICEプローブ: RTCPeerConnection生成失敗 ' + e.message, 'err');
           return;
@@ -876,29 +965,53 @@
         var finished = false;
         function finish() {
           if (finished) return; finished = true;
-          var list = Object.keys(types);
-          log('ICEプローブ: 候補タイプ ' + (list.length ? list.join(', ') : 'なし') +
-            (types.srflx ? '（STUN到達OK）' : '（srflxなし=STUN/UDP到達不可の疑い）') +
-            (types.relay ? '（TURN到達OK）' : '（relayなし=TURN未到達）'),
-            (types.srflx || types.relay) ? 'good' : 'err');
+          var has = function (t) { return found.some(function (c) { return c.type === t; }); };
+          var summary = candidateSummary(found);
+          if (session) session.diagCandidates = summary;
+          log('ICEプローブ候補: ' + summary, (has('srflx') || has('relay')) ? 'good' : 'err');
+          if (!has('srflx')) log('ICEプローブ: srflxなし。STUN/UDP到達不可の疑い（UDP遮断・ファイアウォール）', 'err');
+          if (turnServers.length && !has('relay')) {
+            log('ICEプローブ: relay候補なし。TURN（' + TURN_HOST + '）から割当が取れていません。直接接続できない回線ではHTTPS中継で同期します', 'err');
+          }
+          if (has('relay')) log('ICEプローブ: TURN割当OK（relay候補あり）。直接接続できない場合もTURN中継でつながる見込みです', 'good');
+          var hostCands = found.filter(function (c) { return c.type === 'host'; });
+          if (hostCands.length && hostCands.every(function (c) { return /\.local$/i.test(c.address); })) {
+            log('ICEプローブ: host候補は全てmDNS名（.local）です。同じWi-Fiでも相手が名前解決できない環境（AP分離/マルチキャスト遮断）では直接接続できません');
+          }
           try { pc.close(); } catch (e) {}
         }
         pc.onicecandidate = function (ev) {
           if (!ev.candidate) { finish(); return; }
-          var m = / typ (\w+)/.exec(ev.candidate.candidate || '');
-          if (m) types[m[1]] = true;
+          var parsed = parseCandidate(ev.candidate.candidate);
+          if (parsed) found.push(parsed);
+        };
+        pc.onicegatheringstatechange = function () {
+          if (pc.iceGatheringState === 'complete') finish();
         };
         pc.createOffer().then(function (offer) { return pc.setLocalDescription(offer); })
           .catch(function (err) { log('ICEプローブ失敗: ' + err.message, 'err'); });
-        setTimeout(finish, 7000);
+        setTimeout(finish, 9000);
       }
 
-      /* ---------- fallback signaling over HTTPS polling (ntfy.sh) ----------
-         Runs in parallel with the Nostr/WebSocket path. If the embedding
-         environment blocks external WebSocket but allows HTTPS fetch, this
-         path still discovers the peer and exchanges SDP/ICE. Messages are
-         AES-GCM encrypted with a key derived from the room code; the topic
-         name is a hash of the code, so the code itself never leaves. */
+      /* ---------- HTTPS relay channel (ntfy.sh) ----------
+         Runs in parallel with the Nostr/WebSocket path and carries three
+         things, all AES-GCM encrypted with a key derived from the room
+         code (the topic name is a hash of the code, so the code itself
+         never leaves the device):
+           1. presence (hello / host-here)
+           2. fallback WebRTC signaling (offer / answer / batched ICE)
+           3. the scoreboard itself (state / ack / ping / pong)
+         Item 3 is what guarantees sync when ICE cannot connect at all:
+         AP/client isolation on the same Wi-Fi, mDNS host candidates the
+         peer cannot resolve, no NAT hairpinning, PC firewall dropping
+         UDP, strict NAT, or a dead TURN server. HTTPS to ntfy.sh was
+         confirmed working in exactly the environment where ICE failed.
+         ntfy.sh anonymous limits shape the traffic: 250 published
+         messages/day/IP and a request bucket of 60 burst refilling
+         1 per 5s (shared by every device on the same Wi-Fi). So:
+         subscribe by streaming (one long-lived request) instead of
+         polling, batch ICE candidates, throttle state publishes, and
+         keep presence messages sparse. */
       function b64urlEncode(bytes) {
         var bin = '';
         bytes.forEach(function (b) { bin += String.fromCharCode(b); });
@@ -927,14 +1040,19 @@
 
       function fallbackStart() {
         if (!session || !window.fetch || !crypto.subtle || !window.RTCPeerConnection) {
-          log('HTTPS代替経路は使えません（fetch/crypto/WebRTC不足）', 'err');
+          log('HTTPS中継経路は使えません（fetch/crypto/WebRTC不足）', 'err');
           return;
         }
         var fb = {
           myId: randomId(), topic: null, key: null,
-          peers: new Map(), seen: new Set(), since: Math.floor(Date.now() / 1000) - 15,
+          peers: new Map(), presence: new Map(), seen: new Set(),
+          since: Math.floor(Date.now() / 1000) - 30, lastMessageId: null,
           pollOk: false, pollError: false, stopped: false,
-          publishChain: Promise.resolve(), helloTimer: null
+          mode: 'stream', streamFailures: 0, abort: null, reconnectTimer: null,
+          publishChain: Promise.resolve(), publishCount: 0,
+          helloTimer: null, lastHelloAt: 0,
+          stateTimer: null, pendingState: null, lastStatePublishAt: 0,
+          helloResponseAt: new Map(), ackSentAt: 0
         };
         session.fallback = fb;
         Promise.all([
@@ -947,25 +1065,31 @@
           if (!session || session.fallback !== fb) return;
           fb.topic = 'mjscore-' + results[0].slice(0, 32);
           fb.key = results[1];
-          log('HTTPS代替経路（ntfy.shポーリング）を開始しました');
-          fallbackPoll(fb);
+          log('HTTPS中継経路（ntfy.sh）を開始しました。直接接続できない場合もここ経由で点数を同期します');
+          fallbackSubscribe(fb);
           if (session.role === 'guest') {
-            fallbackPublish(fb, { kind: 'hello', to: '*', name: session.displayName });
+            sendHello(fb);
+            // Retry until the first scoreboard arrives, then drop to a
+            // sparse presence heartbeat to stay within ntfy.sh limits.
             fb.helloTimer = setInterval(function () {
               if (!session || session.fallback !== fb || fb.stopped) return;
-              if (fallbackOpenCount() > 0) return;
-              fallbackPublish(fb, { kind: 'hello', to: '*', name: session.displayName });
-            }, 4000);
+              var interval = session.gotState ? 180000 : 12000;
+              if (Date.now() - fb.lastHelloAt >= interval) sendHello(fb);
+            }, 3000);
           } else {
             fallbackPublish(fb, { kind: 'host-here', to: '*', name: session.displayName });
             fb.helloTimer = setInterval(function () {
               if (!session || session.fallback !== fb || fb.stopped) return;
               fallbackPublish(fb, { kind: 'host-here', to: '*', name: session.displayName });
-            }, 15000);
+            }, 180000);
           }
         }).catch(function (err) {
-          log('HTTPS代替経路の初期化に失敗: ' + (err && err.message), 'err');
+          log('HTTPS中継経路の初期化に失敗: ' + (err && err.message), 'err');
         });
+      }
+      function sendHello(fb) {
+        fb.lastHelloAt = Date.now();
+        fallbackPublish(fb, { kind: 'hello', to: '*', name: session.displayName });
       }
 
       function fallbackStop() {
@@ -973,7 +1097,11 @@
         var fb = session.fallback;
         fb.stopped = true;
         if (fb.helloTimer) clearInterval(fb.helloTimer);
+        if (fb.stateTimer) clearTimeout(fb.stateTimer);
+        if (fb.reconnectTimer) clearTimeout(fb.reconnectTimer);
+        if (fb.abort) { try { fb.abort.abort(); } catch (e) {} }
         fb.peers.forEach(function (peer) {
+          if (peer.candidateTimer) clearTimeout(peer.candidateTimer);
           try { peer.pc && peer.pc.close(); } catch (e) {}
         });
         fb.peers.clear();
@@ -995,53 +1123,151 @@
             })
             .then(function (res) {
               if (!res.ok) throw new Error('ntfy POST status ' + res.status);
-              if (!fb.pollOk) { /* publish works even before first poll */ }
+              fb.publishCount += 1;
             })
             .catch(function (err) {
-              if (!fb.publishErrorLogged) {
+              var message = err && err.message ? err.message : String(err);
+              if (message.indexOf('429') >= 0) {
+                if (!fb.rateLimitLogged) {
+                  fb.rateLimitLogged = true;
+                  log('ntfy.sh送信がレート制限（429）に当たっています。間隔を空けて自動再試行します（無料枠は同一IPで250通/日・バースト制限あり）', 'err');
+                }
+              } else if (!fb.publishErrorLogged) {
                 fb.publishErrorLogged = true;
-                log('ntfy.shへの送信に失敗: ' + (err && err.message) + '。外部HTTPSが遮断されている可能性', 'err');
+                log('ntfy.shへの送信に失敗: ' + message, 'err');
               }
             });
         });
         return fb.publishChain;
       }
 
+      function fallbackEnvelope(fb, line) {
+        if (!line.trim()) return;
+        var envelope;
+        try { envelope = JSON.parse(line); } catch (e) { return; }
+        if (envelope.event !== 'message' || !envelope.message) return;
+        if (fb.seen.has(envelope.id)) return;
+        fb.seen.add(envelope.id);
+        if (fb.seen.size > 600) fb.seen = new Set(Array.from(fb.seen).slice(-300));
+        fb.lastMessageId = envelope.id;
+        if (envelope.time && envelope.time > fb.since) fb.since = envelope.time;
+        fallbackDecrypt(fb, envelope.message);
+      }
+      function fallbackSubscribeOk(fb) {
+        if (!fb.pollOk) {
+          fb.pollOk = true; fb.pollError = false; fb.streamFailures = 0;
+          log('ntfy.sh接続OK（HTTPS中継経路が使えます・' +
+            (fb.mode === 'poll' ? 'ポーリング' : 'ストリーミング') + '）', 'good');
+        }
+      }
+      function fallbackScheduleReconnect(fb, delay) {
+        if (fb.stopped || !session || session.fallback !== fb) return;
+        if (fb.reconnectTimer) clearTimeout(fb.reconnectTimer);
+        fb.reconnectTimer = setTimeout(function () { fallbackSubscribe(fb); }, delay);
+      }
+      // Streaming subscription: one long-lived request, server pushes each
+      // message. Polling every ~1s (the old code) exhausts ntfy.sh's
+      // request bucket (60 burst, refill 1/5s) and earns 429s, which is
+      // what the diagnostic log showed. Polling remains as a slow
+      // fallback for browsers without fetch streaming.
+      function fallbackSubscribe(fb) {
+        if (fb.stopped || !session || session.fallback !== fb) return;
+        var since = fb.lastMessageId || fb.since;
+        var url = 'https://ntfy.sh/' + fb.topic + '/json?since=' + encodeURIComponent(since);
+        var canStream = fb.mode === 'stream' && window.ReadableStream && window.TextDecoder;
+        if (!canStream) { fallbackPoll(fb); return; }
+        fb.abort = window.AbortController ? new AbortController() : null;
+        fetch(url, fb.abort ? { signal: fb.abort.signal } : undefined).then(function (res) {
+          if (!res.ok) throw new Error('ntfy GET status ' + res.status);
+          if (!res.body || !res.body.getReader) throw new Error('streaming unsupported');
+          fallbackSubscribeOk(fb);
+          var reader = res.body.getReader();
+          var decoder = new TextDecoder();
+          var buffer = '';
+          function pump() {
+            return reader.read().then(function (chunk) {
+              if (fb.stopped) return;
+              if (chunk.done) throw new Error('stream closed');
+              buffer += decoder.decode(chunk.value, { stream: true });
+              var lines = buffer.split('\n');
+              buffer = lines.pop();
+              lines.forEach(function (line) { fallbackEnvelope(fb, line); });
+              return pump();
+            });
+          }
+          return pump();
+        }).catch(function (err) {
+          if (fb.stopped) return;
+          var message = err && err.message ? err.message : String(err);
+          if (message.indexOf('AbortError') >= 0 || (err && err.name === 'AbortError')) return;
+          fb.pollError = true;
+          fb.streamFailures += 1;
+          var rateLimited = message.indexOf('429') >= 0;
+          if (!fb.pollErrorLogged) {
+            fb.pollErrorLogged = true;
+            log('ntfy.sh受信接続に失敗: ' + message +
+              (rateLimited ? '（レート制限。間隔を空けて再接続します）' : '（自動で再接続します）'), 'err');
+          }
+          if (fb.streamFailures >= 3 && !rateLimited) {
+            fb.mode = 'poll';
+            log('ストリーミング受信が使えないため、ポーリング受信に切り替えます（反映まで最大6秒ほど）');
+            fallbackScheduleReconnect(fb, 1000);
+          } else {
+            fallbackScheduleReconnect(fb, rateLimited ? 20000 : 4000);
+          }
+        });
+      }
       function fallbackPoll(fb) {
         if (fb.stopped || !session || session.fallback !== fb) return;
-        var url = 'https://ntfy.sh/' + fb.topic + '/json?poll=1&since=' + fb.since;
+        var since = fb.lastMessageId || fb.since;
+        var url = 'https://ntfy.sh/' + fb.topic + '/json?poll=1&since=' + encodeURIComponent(since);
         fetch(url).then(function (res) {
           if (!res.ok) throw new Error('ntfy GET status ' + res.status);
           return res.text();
         }).then(function (text) {
           if (fb.stopped) return;
-          if (!fb.pollOk) {
-            fb.pollOk = true; fb.pollError = false;
-            log('ntfy.shポーリング接続OK（HTTPS代替経路が使えます）', 'good');
-          }
-          text.split('\n').forEach(function (line) {
-            if (!line.trim()) return;
-            var envelope;
-            try { envelope = JSON.parse(line); } catch (e) { return; }
-            if (envelope.event !== 'message' || !envelope.message) return;
-            if (fb.seen.has(envelope.id)) return;
-            fb.seen.add(envelope.id);
-            if (fb.seen.size > 600) fb.seen = new Set(Array.from(fb.seen).slice(-300));
-            if (envelope.time && envelope.time > fb.since) fb.since = envelope.time;
-            fallbackDecrypt(fb, envelope.message);
-          });
+          fallbackSubscribeOk(fb);
+          text.split('\n').forEach(function (line) { fallbackEnvelope(fb, line); });
+          fallbackScheduleReconnect(fb, 6000);
         }).catch(function (err) {
           if (fb.stopped) return;
+          var message = err && err.message ? err.message : String(err);
           fb.pollError = true;
           if (!fb.pollErrorLogged) {
             fb.pollErrorLogged = true;
-            log('ntfy.shポーリングに失敗: ' + (err && err.message) + '。外部HTTPSが遮断されている可能性', 'err');
+            log('ntfy.shポーリングに失敗: ' + message +
+              (message.indexOf('429') >= 0 ? '（レート制限。間隔を空けて再試行します）' : ''), 'err');
           }
-        }).then(function () {
-          if (!fb.stopped && session && session.fallback === fb) {
-            setTimeout(function () { fallbackPoll(fb); }, 1200);
-          }
+          fallbackScheduleReconnect(fb, message.indexOf('429') >= 0 ? 20000 : 10000);
         });
+      }
+
+      // Host -> relay scoreboard publish, throttled to one message per
+      // 2.5s with a trailing send of the latest state, so tapping score
+      // buttons cannot burn the ntfy.sh daily quota.
+      function relayPublishState(payload) {
+        if (!session || session.role !== 'host' || !session.fallback) return false;
+        var fb = session.fallback;
+        fb.pendingState = payload;
+        var wait = 2500 - (Date.now() - fb.lastStatePublishAt);
+        if (wait <= 0) {
+          flushRelayState(fb);
+        } else if (!fb.stateTimer) {
+          fb.stateTimer = setTimeout(function () {
+            fb.stateTimer = null;
+            flushRelayState(fb);
+          }, wait);
+        }
+        return true;
+      }
+      function flushRelayState(fb) {
+        if (!fb.pendingState || fb.stopped) return;
+        var payload = fb.pendingState;
+        fb.pendingState = null;
+        fb.lastStatePublishAt = Date.now();
+        if (session) session.relayStateSentAt = Date.now();
+        fallbackPublish(fb, { kind: 'state', to: '*', name: session.displayName, payload: payload });
+        refreshPeerStepAfterRelay();
       }
 
       function fallbackDecrypt(fb, body) {
@@ -1060,11 +1286,7 @@
       }
 
       function fallbackIceServers() {
-        return [
-          { urls: 'stun:stun.l.google.com:19302' },
-          { urls: 'stun:stun1.l.google.com:19302' },
-          { urls: 'stun:stun.cloudflare.com:3478' }
-        ].concat(TURN_SERVERS);
+        return STUN_SERVERS.concat((session && session.turnServers) || []);
       }
 
       function fallbackPeer(fb, peerId, name, role) {
@@ -1072,19 +1294,51 @@
         if (peer) return peer;
         var pc = new RTCPeerConnection({ iceServers: fallbackIceServers() });
         peer = { id: peerId, name: name || '名無し', role: role, pc: pc, dc: null,
-                 remoteSet: false, pendingCandidates: [], open: false };
+                 remoteSet: false, pendingCandidates: [], open: false,
+                 localCandidates: [], remoteCandidates: [],
+                 candidateQueue: [], candidateTimer: null,
+                 offerSentAt: 0, iceFailedAt: 0, startedAt: Date.now() };
         fb.peers.set(peerId, peer);
+        function elapsed() { return ((Date.now() - peer.startedAt) / 1000).toFixed(1) + 's'; }
         pc.onicecandidate = function (ev) {
           if (ev.candidate) {
-            fallbackPublish(fb, { kind: 'ice', to: peerId, candidate: ev.candidate.toJSON() });
+            var parsed = parseCandidate(ev.candidate.candidate);
+            if (parsed) peer.localCandidates.push(parsed);
+            // Batch candidates: one ntfy publish per ~0.9s window instead
+            // of one per candidate (quota + rate limit).
+            peer.candidateQueue.push(ev.candidate.toJSON());
+            if (!peer.candidateTimer) {
+              peer.candidateTimer = setTimeout(function () {
+                peer.candidateTimer = null;
+                flushCandidates(fb, peer);
+              }, 900);
+            }
+          } else {
+            flushCandidates(fb, peer);
+            log('代替経路 ローカル候補: ' + candidateSummary(peer.localCandidates) +
+              '（相手 ' + peer.name + '）');
+            if (session) session.diagCandidates = candidateSummary(peer.localCandidates);
+          }
+        };
+        pc.oniceconnectionstatechange = function () {
+          log('代替経路 ICE状態: ' + pc.iceConnectionState + '（' + elapsed() + '・相手 ' + peer.name + '）');
+          if (pc.iceConnectionState === 'failed') {
+            peer.iceFailedAt = Date.now();
+            log('代替経路 ICE失敗。ローカル候補 ' + candidateSummary(peer.localCandidates) +
+              ' / 相手候補の受信 ' + peer.remoteCandidates.length + '件 ' +
+              candidateSummary(peer.remoteCandidates), 'err');
+            if (!peer.remoteCandidates.length) {
+              log('相手のICE候補を1件も受信していません。候補交換（シグナリング）側の問題の可能性があります', 'err');
+            }
+            logIceFailureHints(peer);
+            markIceFailed('相手は見つかりましたが直接つながれませんでした（下記ログ参照）');
+          }
+          if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+            logSelectedPair(pc, peer);
           }
         };
         pc.onconnectionstatechange = function () {
-          log('代替経路の接続状態: ' + pc.connectionState + '（相手 ' + peer.name + '）');
-          if (pc.connectionState === 'failed') {
-            setStep(els.stepPeer, els.stepPeerDetail, 'warn',
-              '代替経路でもICE接続に失敗しました（NAT/UDP制限。TURN経由でも届いていません）');
-          }
+          log('代替経路 接続状態: ' + pc.connectionState + '（' + elapsed() + '・相手 ' + peer.name + '）');
           if (pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
             peer.open = false;
             session.profiles.delete('fb:' + peerId);
@@ -1092,15 +1346,61 @@
             updateSessionStatus();
           }
         };
+        pc.onsignalingstatechange = function () {
+          log('代替経路 シグナリング状態: ' + pc.signalingState + '（相手 ' + peer.name + '）');
+        };
         pc.ondatachannel = function (ev) { fallbackBindChannel(fb, peer, ev.channel); };
         return peer;
+      }
+      function flushCandidates(fb, peer) {
+        if (peer.candidateTimer) { clearTimeout(peer.candidateTimer); peer.candidateTimer = null; }
+        if (!peer.candidateQueue.length) return;
+        var batch = peer.candidateQueue;
+        peer.candidateQueue = [];
+        fallbackPublish(fb, { kind: 'ice', to: peer.id, candidates: batch });
+      }
+      function logIceFailureHints(peer) {
+        var hostLocal = peer.localCandidates.filter(function (c) { return c.type === 'host'; });
+        var mdnsOnly = hostLocal.length &&
+          hostLocal.every(function (c) { return /\.local$/i.test(c.address); });
+        var hasRelay = peer.localCandidates.some(function (c) { return c.type === 'relay'; }) ||
+          peer.remoteCandidates.some(function (c) { return c.type === 'relay'; });
+        log('切り分け: 同じWi-Fiでも、AP分離（プライバシーセパレーター）・' +
+          (mdnsOnly ? 'mDNS名（.local）の解決失敗・' : '') +
+          'NATヘアピン不可・PCファイアウォールのUDP遮断があると直接接続は失敗します。' +
+          (hasRelay ? 'relay候補はありましたが中継でもつながりませんでした。'
+                    : 'relay候補がないためTURN中継も使えていません。') +
+          '点数はHTTPS中継経由で同期を続けます', 'err');
+      }
+      function logSelectedPair(pc, peer) {
+        if (!pc.getStats) return;
+        pc.getStats().then(function (stats) {
+          var pairs = [], byId = {};
+          stats.forEach(function (r) {
+            byId[r.id] = r;
+            if (r.type === 'candidate-pair') pairs.push(r);
+          });
+          var selected = pairs.filter(function (p) {
+            return p.selected || (p.nominated && p.state === 'succeeded');
+          })[0] || pairs.filter(function (p) { return p.state === 'succeeded'; })[0];
+          if (!selected) return;
+          var local = byId[selected.localCandidateId] || {};
+          var remote = byId[selected.remoteCandidateId] || {};
+          log('代替経路 選択ペア: local=' + (local.candidateType || '?') + '/' + (local.protocol || '?') +
+            ' remote=' + (remote.candidateType || '?') + '/' + (remote.protocol || '?') +
+            '（相手 ' + peer.name + '）', 'good');
+          if (session) {
+            session.diagPair = 'local=' + (local.candidateType || '?') + '/' + (local.protocol || '?') +
+              ' remote=' + (remote.candidateType || '?') + '/' + (remote.protocol || '?');
+          }
+        }).catch(function () {});
       }
 
       function fallbackBindChannel(fb, peer, dc) {
         peer.dc = dc;
         dc.onopen = function () {
           peer.open = true;
-          markPeerConnected('HTTPS代替経路でWebRTC DataChannelが開きました（相手 ' + peer.name + '）');
+          markPeerConnected('HTTPS中継経路のシグナリングでWebRTC DataChannelが開きました（相手 ' + peer.name + '）');
           log('代替経路でP2P接続しました（相手 ' + peer.name + '）', 'good');
           session.profiles.set('fb:' + peer.id, { name: peer.name, role: peer.role });
           dc.send(JSON.stringify({ type: 'profile', name: session.displayName, role: session.role }));
@@ -1148,12 +1448,35 @@
         };
       }
 
+      function notePresence(fb, id, name, role) {
+        fb.presence.set(id, { name: String(name || '名無し').slice(0, 20), role: role, lastSeen: Date.now() });
+        renderParticipants();
+      }
       function fallbackHandle(fb, msg) {
         if (msg.kind === 'hello') {
           if (session.role !== 'host') return;
-          markDiscovered('HTTPS代替経路で参加者「' + (msg.name || '') + '」の参加表明を受信');
+          notePresence(fb, msg.from, msg.name, 'guest');
+          session.relayGuestSeenAt = Date.now();
+          markDiscovered('HTTPS中継経路で参加者「' + (msg.name || '') + '」の参加表明を受信');
+          // Answer with the current scoreboard over the relay channel
+          // (throttled per guest), so the guest syncs even if ICE fails.
+          var lastResponse = fb.helloResponseAt.get(msg.from) || 0;
+          if (Date.now() - lastResponse > 15000) {
+            fb.helloResponseAt.set(msg.from, Date.now());
+            sendState(null);
+          }
           var existing = fb.peers.get(msg.from);
-          if (existing && (existing.open || existing.offerSentAt && Date.now() - existing.offerSentAt < 8000)) return;
+          if (existing && existing.open) return;
+          if (existing && existing.offerSentAt && Date.now() - existing.offerSentAt < 8000) return;
+          if (existing && existing.iceFailedAt && Date.now() - existing.iceFailedAt < 60000) {
+            // Direct path just failed; relay sync covers us. Retry the
+            // offer at most once a minute instead of on every hello.
+            return;
+          }
+          if (existing) {
+            try { existing.pc.close(); } catch (e) {}
+            fb.peers.delete(msg.from);
+          }
           var peer = fallbackPeer(fb, msg.from, msg.name, 'guest');
           var dc = peer.pc.createDataChannel('score');
           fallbackBindChannel(fb, peer, dc);
@@ -1169,10 +1492,46 @@
           });
         } else if (msg.kind === 'host-here') {
           if (session.role !== 'guest') return;
-          markDiscovered('HTTPS代替経路でホスト「' + (msg.name || '') + '」の存在を確認。オファー待ち');
+          notePresence(fb, msg.from, msg.name, 'host');
+          markDiscovered('HTTPS中継経路でホスト「' + (msg.name || '') + '」の存在を確認');
+        } else if (msg.kind === 'state') {
+          if (session.role !== 'guest') return;
+          notePresence(fb, msg.from, msg.name, 'host');
+          markDiscovered('HTTPS中継経路でホスト「' + (msg.name || '') + '」から点数表を受信');
+          session.gotStateViaRelay = true;
+          handleStatePayload(msg.payload, function (seq) {
+            // Ack sparingly (first time, then at most every 30s) to stay
+            // within the ntfy.sh publish quota.
+            if (Date.now() - fb.ackSentAt > 30000) {
+              fb.ackSentAt = Date.now();
+              fallbackPublish(fb, { kind: 'ack', to: msg.from, seq: seq });
+            }
+          });
+          refreshPeerStepAfterRelay();
+        } else if (msg.kind === 'ack') {
+          if (session.role !== 'host') return;
+          session.ackViaRelay = true;
+          handleAckPayload({ seq: msg.seq });
+          refreshPeerStepAfterRelay();
+        } else if (msg.kind === 'ping') {
+          fallbackPublish(fb, { kind: 'pong', to: msg.from, id: msg.id });
+        } else if (msg.kind === 'pong') {
+          if (session.pingWaiter && session.pingWaiter.id === msg.id) {
+            session.pingWaiter.resolve(Date.now() - session.pingWaiter.at);
+            session.pingWaiter = null;
+          }
         } else if (msg.kind === 'offer') {
           if (session.role !== 'guest') return;
-          markDiscovered('HTTPS代替経路でホストから接続オファーを受信');
+          notePresence(fb, msg.from, msg.name, 'host');
+          markDiscovered('HTTPS中継経路でホストから接続オファーを受信');
+          var existingGuest = fb.peers.get(msg.from);
+          if (existingGuest && existingGuest.open) return;
+          if (existingGuest && (existingGuest.iceFailedAt ||
+              existingGuest.pc.connectionState === 'failed' ||
+              existingGuest.pc.connectionState === 'closed')) {
+            try { existingGuest.pc.close(); } catch (e) {}
+            fb.peers.delete(msg.from);
+          }
           var gpeer = fallbackPeer(fb, msg.from, msg.name, 'host');
           gpeer.pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp }).then(function () {
             gpeer.remoteSet = true;
@@ -1191,7 +1550,7 @@
           if (session.role !== 'host') return;
           var hpeer = fb.peers.get(msg.from);
           if (!hpeer) return;
-          markDiscovered('HTTPS代替経路で参加者から接続アンサーを受信');
+          markDiscovered('HTTPS中継経路で参加者から接続アンサーを受信');
           hpeer.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).then(function () {
             hpeer.remoteSet = true;
             hpeer.pendingCandidates.forEach(function (c) { hpeer.pc.addIceCandidate(c).catch(function () {}); });
@@ -1201,9 +1560,20 @@
           });
         } else if (msg.kind === 'ice') {
           var ipeer = fb.peers.get(msg.from);
-          if (!ipeer || !msg.candidate) return;
-          if (ipeer.remoteSet) ipeer.pc.addIceCandidate(msg.candidate).catch(function () {});
-          else ipeer.pendingCandidates.push(msg.candidate);
+          var candidates = msg.candidates || (msg.candidate ? [msg.candidate] : []);
+          if (!candidates.length) return;
+          if (!ipeer) {
+            log('相手のICE候補を' + candidates.length + '件受信しましたが、対応する接続がまだありません（オファー未着の可能性）');
+            return;
+          }
+          candidates.forEach(function (candidate) {
+            var parsed = parseCandidate(candidate && candidate.candidate);
+            if (parsed) ipeer.remoteCandidates.push(parsed);
+            if (ipeer.remoteSet) ipeer.pc.addIceCandidate(candidate).catch(function () {});
+            else ipeer.pendingCandidates.push(candidate);
+          });
+          log('相手のICE候補を受信: +' + candidates.length + '件（累計' +
+            ipeer.remoteCandidates.length + '件 ' + candidateSummary(ipeer.remoteCandidates) + '）');
         }
       }
 
@@ -1230,6 +1600,12 @@
         if (!session || session.role === 'host') return;
         var next = validateState(payload && payload.state);
         if (!next) { log('受信した点数データの形式が不正でした', 'err'); return; }
+        // The same state can arrive over both P2P and the HTTPS relay;
+        // apply each sequence number once.
+        if (payload.seq && session.lastSeq && payload.seq <= session.lastSeq) {
+          if (ackFn) ackFn(payload.seq);
+          return;
+        }
         board = next;
         session.gotState = true;
         session.lastSeq = payload.seq || session.lastSeq;
@@ -1251,13 +1627,17 @@
       }
 
       /* ---------- join / leave ---------- */
-      function roomConfig(code) {
+      function roomConfig(code, turnServers) {
         return {
           appId: APP_ID,
           password: code,
           identity: 'none',
           relayConfig: { urls: RELAYS.slice(), warnOnRelayFailure: false },
-          turnConfig: TURN_SERVERS
+          rtcConfig: {
+            iceServers: STUN_SERVERS.slice(),
+            iceCandidatePoolSize: 4
+          },
+          turnConfig: turnServers || []
         };
       }
       function roomIdFor(code) { return 'mahjong-' + code.toLowerCase(); }
@@ -1299,9 +1679,16 @@
           role === 'host' ? '参加者の接続を待っています' : 'ホストを探しています');
         setStep(els.stepData, els.stepDataDetail, 'pending', '点数表が届く／相手に届くと完了');
 
+        // Mint time-limited TURN credentials first (async HMAC), then join.
+        generateTurnServers().then(function (turnServers) {
+          startJoin(role, code, displayName, turnServers);
+        });
+      }
+
+      function startJoin(role, code, displayName, turnServers) {
         var room;
         try {
-          room = Trystero.joinRoom(roomConfig(code), roomIdFor(code));
+          room = Trystero.joinRoom(roomConfig(code, turnServers), roomIdFor(code));
         } catch (err) {
           log('接続開始に失敗: ' + (err && err.message ? err.message : err), 'err');
           setStatus('接続エラー', 'error');
@@ -1312,13 +1699,22 @@
 
         session = {
           role: role, code: code, displayName: displayName, room: room,
+          turnServers: turnServers,
           selfUserId: null, hostUserId: role === 'host' ? null : null,
           hostPeerId: null, profiles: new Map(), seq: 0, lastSeq: 0,
           startedAt: Date.now(), relayOk: false, relayEverOpen: false, relayOpen: 0,
           relayBlockLogged: false, discovered: false, gotState: false,
+          iceFailed: false, gotStateViaRelay: false, ackViaRelay: false,
+          relayGuestSeenAt: 0, relayStateSentAt: 0,
+          diagCandidates: '', diagPair: '',
           fallback: null, pingWaiter: null,
           profile: null, scoreAction: null, ackAction: null, requestAction: null
         };
+        if (turnServers.length) {
+          log('TURN資格情報を生成しました（' + TURN_HOST + '・時限認証）。割当が取れるかはICEプローブで確認します');
+        } else {
+          log('TURN資格情報を生成できませんでした。直接接続できない場合はHTTPS中継で同期します', 'err');
+        }
 
         session.profile = room.makeUserState('profile', { name: displayName, role: role });
         session.scoreAction = room.makeAction('score-state');
@@ -1331,12 +1727,12 @@
           log('接続エラー [' + codeText + '] ' + message, 'err');
           if (codeText === 'peer-connect-failed') {
             markDiscovered('相手は発見できましたが、SDP交換後のICE接続に失敗しました');
-            setStep(els.stepPeer, els.stepPeerDetail, 'warn',
-              '相手は見つかりましたが直接つながれませんでした（NAT/ファイアウォール/UDP制限。TURN経由でも失敗しています）');
+            log('ICE接続失敗（Nostr経路）。同じWi-FiでもAP分離（プライバシーセパレーター）・mDNS名の解決失敗・NATヘアピン不可・PCファイアウォールのUDP遮断で起こります。候補内訳はICEプローブと代替経路ログを確認してください', 'err');
+            markIceFailed('相手は見つかりましたが直接つながれませんでした（AP分離/mDNS解決失敗/ファイアウォール/NAT。TURN割当の有無はICEプローブ参照）');
           } else if (codeText === 'relay-failed') {
             setStep(els.stepRelay, els.stepRelayDetail, 'error',
               '全リレーへの接続に失敗しました。外部WebSocketがこの表示環境（CSP/サンドボックス）で遮断されている可能性が高いです');
-            log('全リレー失敗。WebSocket経路はこの環境で使えない可能性が高いので、HTTPS代替経路の成否を確認してください', 'err');
+            log('全リレー失敗。WebSocket経路はこの環境で使えない可能性が高いので、HTTPS中継経路の成否を確認してください', 'err');
           } else if (codeText === 'decrypt-failed') {
             markDiscovered('相手の接続情報は届きましたが復号できませんでした');
             log('復号失敗。部屋コードが相手と一致していない可能性があります', 'err');
@@ -1358,8 +1754,13 @@
           log('ピアが切断しました');
           renderParticipants();
           if (session && Object.keys(session.room.getPeers()).length === 0 && fallbackOpenCount() === 0) {
-            setStep(els.stepPeer, els.stepPeerDetail, 'busy',
-              session.role === 'host' ? '参加者の接続を待っています' : 'ホストとの接続が切れました。再接続を待っています');
+            if (relaySyncActive()) {
+              setStep(els.stepPeer, els.stepPeerDetail, 'warn',
+                '直接接続は切れましたが、HTTPS中継経由で点数を同期しています（反映まで数秒）');
+            } else {
+              setStep(els.stepPeer, els.stepPeerDetail, 'busy',
+                session.role === 'host' ? '参加者の接続を待っています' : 'ホストとの接続が切れました。再接続を待っています');
+            }
             if (session.role === 'guest') session.hostPeerId = null;
           }
           updateSessionStatus();
@@ -1444,7 +1845,6 @@
 
         relayTimer = setInterval(pollRelays, 1000);
         pollRelays();
-        probeWebSocket();
         probeFetch();
         probeIce();
         fallbackStart();
@@ -1475,25 +1875,30 @@
           if (!session) return;
           var peerCount = Object.keys(session.room.getPeers()).length + fallbackOpenCount();
           if (peerCount > 0) return;
+          if (relaySyncActive()) {
+            log('20秒経過: 直接接続はまだ開いていませんが、HTTPS中継経由で点数を同期しています');
+            updateSessionStatus();
+            return;
+          }
           if (session.role === 'guest' && session.gotState) return;
           var fb = session.fallback;
           var diagnosis;
           if (!session.relayEverOpen && !(fb && fb.pollOk)) {
-            diagnosis = 'リレーにもHTTPS代替経路にもつながっていません。この表示環境（Museのiframe/CSP等）で外部接続が遮断されている可能性が濃厚です。同じHTMLを外部に置く（GitHub Pages等）と通るはずです';
+            diagnosis = 'リレーにもHTTPS中継経路にもつながっていません。この表示環境（Museのiframe/CSP等）で外部接続が遮断されている可能性が濃厚です。同じHTMLを外部に置く（Cloudflare Pages等）と通るはずです';
           } else if (!session.relayEverOpen && fb && fb.pollOk) {
-            diagnosis = 'WebSocketは遮断されていますがHTTPS代替経路は通っています。相手が見つからないのは、ホスト側がまだ開いていない／コード不一致の可能性';
+            diagnosis = 'WebSocketは遮断されていますがHTTPS中継経路は通っています。相手が見つからないのは、ホスト側がまだ開いていない／コード不一致の可能性';
           } else if (!session.discovered) {
             diagnosis = 'シグナリングにはつながっていますが相手が見つかりません。コードの入力ミス、または相手が部屋を開いていない可能性';
           } else {
-            diagnosis = '相手は発見できましたがP2P接続（ICE）が開いていません。NAT/UDP制限の可能性';
+            diagnosis = '相手は発見できましたがP2P接続（ICE）が開いていません。同じWi-FiでもAP分離・mDNS解決失敗・ファイアウォールで起こります。HTTPS中継経由の同期を待っています';
           }
-          setStatus(session.role === 'guest' ? 'ホストが見つかりません' : '参加者が見つかりません', 'warn');
           if (!session.discovered) {
             setStep(els.stepDiscover, els.stepDiscoverDetail, 'warn', diagnosis + '（待機は続けます）');
-          } else {
+          } else if (!session.iceFailed) {
             setStep(els.stepPeer, els.stepPeerDetail, 'warn', diagnosis + '（待機は続けます）');
           }
           log('20秒経過の診断: ' + diagnosis, 'err');
+          updateSessionStatus();
         }, 20000);
         updateSessionStatus();
       }
@@ -1501,12 +1906,23 @@
       function updateSessionStatus() {
         if (!session) { setStatus('未接続', ''); return; }
         var peers = Object.keys(session.room.getPeers()).length + fallbackOpenCount();
+        var relayPeers = 0;
+        if (session.fallback) {
+          var now = Date.now();
+          session.fallback.presence.forEach(function (p) {
+            if (now - p.lastSeen <= 420000) relayPeers += 1;
+          });
+        }
         if (session.role === 'host') {
-          if (peers > 0) setStatus('共有中（相手 ' + peers + '人）', 'ok');
+          if (peers > 0) setStatus('共有中（P2P・相手 ' + peers + '人）', 'ok');
+          else if (relaySyncActive()) setStatus('中継経由で共有中（相手 ' + Math.max(relayPeers, 1) + '人）', 'ok');
+          else if (session.discovered) setStatus('相手発見済み・接続試行中', 'busy');
           else setStatus('部屋を開いています・参加者待ち', 'busy');
         } else {
-          if (session.gotState) setStatus('ホストと接続中', 'ok');
+          if (session.gotState && peers > 0) setStatus('ホストと接続中（P2P）', 'ok');
+          else if (session.gotState) setStatus('中継経由で受信中', 'ok');
           else if (peers > 0) setStatus('接続済み・点数表待ち', 'busy');
+          else if (session.discovered) setStatus('ホスト発見済み・接続試行中', 'busy');
           else setStatus('ホストを探しています…', 'busy');
         }
         renderParticipants();
@@ -1544,19 +1960,21 @@
         var peerIds = Object.keys(session.room.getPeers());
         if (session.role === 'guest' && session.hostPeerId) peerIds = [session.hostPeerId];
         if (!peerIds.length) {
-          if (fallbackOpenCount() > 0) {
+          if (fallbackOpenCount() > 0 || (session.fallback && session.fallback.presence.size > 0)) {
             var pingId = randomId();
+            var viaRelay = fallbackOpenCount() === 0;
             els.pingBtn.disabled = true;
-            log('Ping送信中（HTTPS代替経路）…');
+            log('Ping送信中（' + (viaRelay ? 'HTTPS中継経路' : '代替P2P経路') + '）…');
             session.pingWaiter = {
               id: pingId, at: Date.now(),
               resolve: function (ms) {
                 els.pingBtn.disabled = false;
                 els.metaPing.textContent = Math.round(ms) + ' ms';
-                log('Ping応答: ' + Math.round(ms) + 'ms', 'good');
+                log('Ping応答: ' + Math.round(ms) + 'ms' + (viaRelay ? '（中継経由）' : ''), 'good');
               }
             };
-            fallbackSend({ type: 'ping', id: pingId }, null);
+            if (viaRelay) fallbackPublish(session.fallback, { kind: 'ping', to: '*', id: pingId });
+            else fallbackSend({ type: 'ping', id: pingId }, null);
             setTimeout(function () {
               if (session && session.pingWaiter && session.pingWaiter.id === pingId) {
                 session.pingWaiter = null;
@@ -1564,7 +1982,7 @@
                 els.metaPing.textContent = '失敗';
                 log('Pingに失敗しました', 'err');
               }
-            }, 5000);
+            }, 8000);
             return;
           }
           log('Ping相手がいません（まだ誰とも接続していません）', 'err');
@@ -1663,6 +2081,7 @@
         }
       });
       els.copyDiag.addEventListener('click', function () {
+        var logLines = Array.from(els.log.children).map(function (li) { return li.textContent; });
         var lines = ['[麻雀点数共有 診断] ' + new Date().toLocaleString('ja-JP'),
           '状態: ' + els.statusText.textContent,
           '1 ライブラリ: ' + els.stepLibraryDetail.textContent,
@@ -1670,10 +2089,13 @@
           '3 相手発見: ' + els.stepDiscoverDetail.textContent,
           '4 P2P: ' + els.stepPeerDetail.textContent,
           '5 データ: ' + els.stepDataDetail.textContent,
+          '候補サマリ: ' + ((session && session.diagCandidates) || '未取得') +
+            (session && session.diagPair ? ' / 選択ペア ' + session.diagPair : ''),
+          '中継送信回数: ' + (session && session.fallback ? session.fallback.publishCount : 0) +
+            '回（ntfy.sh無料枠の目安: 同一IPで250通/日）',
           '--- リレー状態 ---',
           els.relayList.textContent.replace(/\s*\[/g, '\n[').trim(),
-          '--- ログ ---',
-          els.log.textContent];
+          '--- ログ ---'].concat(logLines);
         var text = lines.join('\n');
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(text).then(function () {
