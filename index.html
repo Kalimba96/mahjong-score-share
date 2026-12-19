@@ -365,7 +365,7 @@
             </li>
             <li id="stepRelay" data-state="pending">
               <span class="step-icon">2</span>
-              <div><div class="step-title">シグナリング接続（Nostrリレー＋HTTPS中継）</div><div class="step-detail" id="stepRelayDetail">部屋を開くと接続します</div></div>
+              <div><div class="step-title">中継・シグナリング接続（MQTT中継が主経路）</div><div class="step-detail" id="stepRelayDetail">部屋を開くと接続します</div></div>
             </li>
             <li id="stepDiscover" data-state="pending">
               <span class="step-icon">3</span>
@@ -373,14 +373,14 @@
             </li>
             <li id="stepPeer" data-state="pending">
               <span class="step-icon">4</span>
-              <div><div class="step-title">WebRTC P2P接続（ICE/DataChannel）</div><div class="step-detail" id="stepPeerDetail">相手端末との直接接続を待ちます</div></div>
+              <div><div class="step-title">直接接続（WebRTC P2P・任意の高速経路）</div><div class="step-detail" id="stepPeerDetail">開けば高速。開かなくても中継経由で同期します</div></div>
             </li>
             <li id="stepData" data-state="pending">
               <span class="step-icon">5</span>
               <div><div class="step-title">点数データの送受信</div><div class="step-detail" id="stepDataDetail">点数表が届く／相手に届くと完了</div></div>
             </li>
           </ol>
-          <h3>リレーの状態</h3>
+          <h3>中継・リレーの状態</h3>
           <ul class="relay-list" id="relayList"><li>部屋を開くと各リレーへの接続状態を表示します</li></ul>
           <div class="btn-row">
             <button type="button" class="btn small" id="copyDiag">診断ログをコピー</button>
@@ -399,7 +399,7 @@
 
           <div class="waiting hidden" id="waitingBox">
             ホストからの点数表を待っています…<br />
-            <span style="font-weight:500">部屋コードと、ホストが部屋を開いたままかを確認してください。</span>
+            <span style="font-weight:500">ホストから最新の点数表が届くと表示されます。部屋コードと、ホストが部屋を開いているかを確認してください。</span>
           </div>
 
           <div class="round-controls">
@@ -445,7 +445,7 @@
           </ol>
           <p class="hint">別端末が手元にないときは、同じ端末でこのページをもう1つのタブ（または別ブラウザ）で開き、そちらを参加者にして確認できます。ただし回線越し（別ネットワーク間）の確認にはならないので、最終的にはスマホとPCなど別端末でも試してください。</p>
           <p class="foot-note">
-            構成: 接続の仲介（シグナリング）は公開Nostrリレー（WebSocket）を使い、点数データはまずWebRTC DataChannelで端末間を直接送ります。同じWi-FiでもAP分離（プライバシーセパレーター）・mDNS名の解決失敗・NATヘアピン不可・ファイアウォールで直接接続できないことがあるため、その場合は暗号化した点数表をHTTPS中継（ntfy.sh）経由で同期します（反映まで数秒）。TURN中継（staticauth.openrelay.metered.caの時限認証）も併用しますが、割当が取れるかは回線次第です。仲介・中継サーバーには暗号化された情報しか渡りません。外部接続が両方とも遮断される表示環境では接続できないため、その場合は「接続ステップ」とログの診断結果を確認してください。
+            構成: 点数表は部屋コードから作った鍵で暗号化し、公開MQTTブローカー複数へ保存配信（retained）＋定期再送する中継経路が主経路です。途中参加でも最新の点数表を受け取れます。トピック名も部屋コードのハッシュなので、コード自体や点数の中身は中継サーバーに渡りません。WebRTC P2P（Nostrリレーで仲介、TURN併用）は開けば使う任意の高速経路で、同じWi-FiでもAP分離・mDNS解決失敗・NAT・ファイアウォールで開かないことがありますが、その場合も中継経由で同期は続きます。MQTTに接続できない環境では予備としてHTTPS中継（ntfy.sh）も使います。
           </p>
         </section>
       </div>
@@ -509,9 +509,12 @@
             var credential = btoa(String.fromCharCode.apply(null, Array.from(new Uint8Array(sig))));
             return [{
               urls: [
-                'turn:' + TURN_HOST + ':80',
-                'turn:' + TURN_HOST + ':443',
+                'turn:' + TURN_HOST + ':80?transport=udp',
+                'turn:' + TURN_HOST + ':80?transport=tcp',
+                'turn:' + TURN_HOST + ':443?transport=udp',
                 'turn:' + TURN_HOST + ':443?transport=tcp',
+                'turn:' + TURN_HOST + ':3478?transport=udp',
+                'turn:' + TURN_HOST + ':3478?transport=tcp',
                 'turns:' + TURN_HOST + ':443?transport=tcp'
               ],
               username: username,
@@ -520,6 +523,27 @@
           })
           .catch(function () { return []; });
       }
+
+      // Public MQTT brokers (WebSocket) carrying the encrypted scoreboard
+      // as the PRIMARY sync path: the host publishes the state retained on
+      // a topic derived from a hash of the room code, guests subscribe and
+      // immediately receive the latest retained state (late join works).
+      // All brokers are connected in parallel and every message is
+      // published to all of them; duplicates are dropped by message id.
+      // broker.emqx.io was verified end-to-end (CONNECT/SUBSCRIBE/
+      // PUBLISH echo) on 2026-12-20, but its retained delivery to late
+      // subscribers appears disabled, so late join is guaranteed by the
+      // guest hello -> host state response plus 30s periodic republish;
+      // retained still helps on brokers that support it. Anyone can read a public
+      // broker, so payloads are AES-GCM encrypted with a key derived from
+      // the room code and the topic is a hash: neither the code nor the
+      // scores are visible to the broker.
+      var MQTT_BROKERS = [
+        { url: 'wss://broker.emqx.io:8084/mqtt', label: 'broker.emqx.io' },
+        { url: 'wss://broker.hivemq.com:8884/mqtt', label: 'broker.hivemq.com' },
+        { url: 'wss://mqtt.eclipseprojects.io:443/mqtt', label: 'mqtt.eclipseprojects.io' },
+        { url: 'wss://test.mosquitto.org:8081/mqtt', label: 'test.mosquitto.org' }
+      ];
 
       function $(id) { return document.getElementById(id); }
       var els = {
@@ -808,11 +832,26 @@
       var RELAY_STATE_LABEL = { 0: '接続中', 1: '接続OK', 2: '切断中', 3: '切断' };
       function relayHost(url) { return url.replace(/^wss:\/\//, ''); }
       function pollRelays() {
-        if (!session || !window.Trystero) return;
-        var sockets = {};
-        try { sockets = Trystero.getRelaySockets() || {}; } catch (e) { sockets = {}; }
-        var open = 0;
+        if (!session) return;
+        var fb = session.fallback;
+        var mqttOpen = fb ? mqttConnectedCount(fb) : 0;
         els.relayList.innerHTML = '';
+        if (fb) {
+          fb.brokers.forEach(function (broker) {
+            var li = document.createElement('li');
+            var st = document.createElement('span');
+            st.className = broker.state === 'open' ? 'st-open' : (broker.state === 'connecting' ? 'st-busy' : 'st-closed');
+            st.textContent = '[' + (broker.state === 'open' ? '接続OK' : (broker.state === 'connecting' ? '接続中' : '切断・再接続待ち')) + '] ';
+            li.appendChild(st);
+            li.appendChild(document.createTextNode('MQTT中継 ' + broker.label));
+            els.relayList.appendChild(li);
+          });
+        }
+        var sockets = {};
+        if (window.Trystero) {
+          try { sockets = Trystero.getRelaySockets() || {}; } catch (e) { sockets = {}; }
+        }
+        var open = 0;
         RELAYS.forEach(function (url) {
           var sock = sockets[url];
           var state = sock ? sock.readyState : 3;
@@ -822,37 +861,48 @@
           st.className = state === 1 ? 'st-open' : (state === 0 ? 'st-busy' : 'st-closed');
           st.textContent = '[' + (RELAY_STATE_LABEL[state] || state) + '] ';
           li.appendChild(st);
-          li.appendChild(document.createTextNode(relayHost(url)));
+          li.appendChild(document.createTextNode('Nostr ' + relayHost(url)));
           els.relayList.appendChild(li);
         });
-        if (session.fallback) {
+        if (fb) {
           var fbLi = document.createElement('li');
           var fbSt = document.createElement('span');
-          fbSt.className = session.fallback.pollOk ? 'st-open' : (session.fallback.pollError ? 'st-closed' : 'st-busy');
-          fbSt.textContent = '[' + (session.fallback.pollOk ? '接続OK' : (session.fallback.pollError ? 'エラー' : '接続中')) + '] ';
-          fbLi.appendChild(fbSt);
-          fbLi.appendChild(document.createTextNode(
-            'ntfy.sh（HTTPS中継・' + (session.fallback.mode === 'poll' ? 'ポーリング' : 'ストリーミング') +
-            '／送信' + session.fallback.publishCount + '回）'));
+          if (!fb.ntfyStarted) {
+            fbSt.className = 'st-busy';
+            fbSt.textContent = '[待機中] ';
+            fbLi.appendChild(fbSt);
+            fbLi.appendChild(document.createTextNode('ntfy.sh（HTTPS中継・予備。MQTT正常時は使わずレート制限を避けます）'));
+          } else {
+            fbSt.className = fb.pollOk ? 'st-open' : (fb.pollError ? 'st-closed' : 'st-busy');
+            fbSt.textContent = '[' + (fb.pollOk ? '接続OK' : (fb.pollError ? 'エラー' : '接続中')) + '] ';
+            fbLi.appendChild(fbSt);
+            fbLi.appendChild(document.createTextNode(
+              'ntfy.sh（HTTPS中継・' + (fb.mode === 'poll' ? 'ポーリング' : 'ストリーミング') +
+              '／送信' + fb.publishCount + '回）'));
+          }
           els.relayList.appendChild(fbLi);
         }
         session.relayOpen = open;
-        if (open > 0) {
+        session.mqttOpen = mqttOpen;
+        var parts = [];
+        if (fb) parts.push('MQTT中継 ' + mqttOpen + '/' + MQTT_BROKERS.length + '本');
+        parts.push('Nostr ' + open + '/' + RELAYS.length + '本');
+        if (fb && fb.ntfyStarted) parts.push('ntfy.sh ' + (fb.pollOk ? 'OK' : '接続中/エラー'));
+        if (mqttOpen > 0 || open > 0 || (fb && fb.pollOk)) {
           session.relayEverOpen = true;
+          session.anyRelayEverOpen = true;
           setStep(els.stepRelay, els.stepRelayDetail, 'ok',
-            'Nostrリレー ' + open + '/' + RELAYS.length + ' 本に接続中（仲介のみ・点数は通りません）' +
-            (session.fallback && session.fallback.pollOk ? '＋HTTPS中継OK' : ''));
-          if (!session.relayOk) { session.relayOk = true; log('シグナリング用リレーに接続しました（' + open + '本）', 'good'); }
+            parts.join('・') + 'に接続中（点数は暗号化して中継されます）');
+          if (!session.relayOk) { session.relayOk = true; log('中継・シグナリングに接続しました（' + parts.join('・') + '）', 'good'); }
         } else if (Date.now() - session.startedAt > 10000) {
-          setStep(els.stepRelay, els.stepRelayDetail, session.fallback && session.fallback.pollOk ? 'warn' : 'warn',
-            'Nostrリレーにはつながっていません（外部WebSocket遮断の可能性）' +
-            (session.fallback && session.fallback.pollOk ? 'が、HTTPS中継経路は使えます' : '。HTTPS中継経路の状態も確認してください'));
+          setStep(els.stepRelay, els.stepRelayDetail, 'warn',
+            '中継・シグナリングにまだ接続できていません（外部接続遮断の可能性）。自動で再接続を続けます');
           if (!session.relayBlockLogged) {
             session.relayBlockLogged = true;
-            log('10秒経ってもリレー0本。外部WebSocket遮断の疑いが強いです。HTTPS中継経路（ntfy.sh）の状態も確認してください', 'err');
+            log('10秒経っても中継・リレーに接続できません。外部接続が遮断されている可能性があります（自動再接続を続けます）', 'err');
           }
         } else {
-          setStep(els.stepRelay, els.stepRelayDetail, 'busy', 'リレーへ接続中…（' + open + '/' + RELAYS.length + '）');
+          setStep(els.stepRelay, els.stepRelayDetail, 'busy', '中継・リレーへ接続中…（' + parts.join('・') + '）');
         }
       }
 
@@ -878,8 +928,11 @@
         if (!session) return;
         session.iceFailed = true;
         if (relaySyncActive()) {
+          setStep(els.stepPeer, els.stepPeerDetail, 'ok',
+            '直接接続（P2P）は開いていませんが、中継経由で同期中です（問題ありません）');
+        } else if ((session.fallback && mqttConnectedCount(session.fallback) > 0) || session.gotState) {
           setStep(els.stepPeer, els.stepPeerDetail, 'warn',
-            '直接接続（ICE）は失敗しましたが、HTTPS中継経由で点数を同期しています（反映まで数秒）');
+            '直接接続（P2P）は開いていませんが、中継経路で同期します（P2Pは任意です）');
         } else {
           setStep(els.stepPeer, els.stepPeerDetail, 'warn', detail);
         }
@@ -888,12 +941,12 @@
       function relaySyncActive() {
         if (!session) return false;
         if (session.role === 'guest') return session.gotStateViaRelay;
-        return session.ackViaRelay || (session.relayGuestSeenAt > 0 && session.relayStateSentAt > 0);
+        return session.ackViaRelay || (session.relayGuestSeenAt > 0 && session.statePublishedAt > 0);
       }
       function refreshPeerStepAfterRelay() {
         if (session && session.iceFailed && relaySyncActive()) {
-          setStep(els.stepPeer, els.stepPeerDetail, 'warn',
-            '直接接続（ICE）は失敗しましたが、HTTPS中継経由で点数を同期しています（反映まで数秒）');
+          setStep(els.stepPeer, els.stepPeerDetail, 'ok',
+            '直接接続（P2P）は開いていませんが、中継経由で同期中です（問題ありません）');
         }
         updateSessionStatus();
       }
@@ -971,12 +1024,12 @@
           log('ICEプローブ候補: ' + summary, (has('srflx') || has('relay')) ? 'good' : 'err');
           if (!has('srflx')) log('ICEプローブ: srflxなし。STUN/UDP到達不可の疑い（UDP遮断・ファイアウォール）', 'err');
           if (turnServers.length && !has('relay')) {
-            log('ICEプローブ: relay候補なし。TURN（' + TURN_HOST + '）から割当が取れていません。直接接続できない回線ではHTTPS中継で同期します', 'err');
+            log('ICEプローブ: relay候補なし。TURN（' + TURN_HOST + '）から割当が取れていません。P2Pが開かなくても中継経路で同期します');
           }
           if (has('relay')) log('ICEプローブ: TURN割当OK（relay候補あり）。直接接続できない場合もTURN中継でつながる見込みです', 'good');
           var hostCands = found.filter(function (c) { return c.type === 'host'; });
           if (hostCands.length && hostCands.every(function (c) { return /\.local$/i.test(c.address); })) {
-            log('ICEプローブ: host候補は全てmDNS名（.local）です。同じWi-Fiでも相手が名前解決できない環境（AP分離/マルチキャスト遮断）では直接接続できません');
+            log('ICEプローブ: host候補は全てmDNS名（.local）です。同じWi-Fiでも相手が名前解決できない環境（AP分離/マルチキャスト遮断）では直接接続できませんが、中継経路で同期します');
           }
           try { pc.close(); } catch (e) {}
         }
@@ -993,25 +1046,24 @@
         setTimeout(finish, 9000);
       }
 
-      /* ---------- HTTPS relay channel (ntfy.sh) ----------
-         Runs in parallel with the Nostr/WebSocket path and carries three
-         things, all AES-GCM encrypted with a key derived from the room
-         code (the topic name is a hash of the code, so the code itself
-         never leaves the device):
-           1. presence (hello / host-here)
-           2. fallback WebRTC signaling (offer / answer / batched ICE)
-           3. the scoreboard itself (state / ack / ping / pong)
-         Item 3 is what guarantees sync when ICE cannot connect at all:
-         AP/client isolation on the same Wi-Fi, mDNS host candidates the
-         peer cannot resolve, no NAT hairpinning, PC firewall dropping
-         UDP, strict NAT, or a dead TURN server. HTTPS to ntfy.sh was
-         confirmed working in exactly the environment where ICE failed.
-         ntfy.sh anonymous limits shape the traffic: 250 published
-         messages/day/IP and a request bucket of 60 burst refilling
-         1 per 5s (shared by every device on the same Wi-Fi). So:
-         subscribe by streaming (one long-lived request) instead of
-         polling, batch ICE candidates, throttle state publishes, and
-         keep presence messages sparse. */
+      /* ---------- Relay channel (MQTT primary, ntfy.sh backup) ----------
+         The scoreboard syncs through public MQTT brokers as the primary
+         path (WebRTC P2P is only an optional fast path). The host
+         publishes the encrypted state retained on a hashed topic, so a
+         guest who joins late immediately receives the latest scoreboard.
+         All brokers are connected in parallel; every message goes to all
+         of them and duplicates are dropped by message id. Carried kinds:
+         presence (hello / host-here), the scoreboard (state / ack), and
+         ping / pong. Payloads are AES-GCM encrypted with a key derived
+         from the room code; topics are hashes of the code.
+         ntfy.sh (HTTPS) is a backup that only starts when no MQTT broker
+         is reachable, because its anonymous limits (250 messages/day/IP
+         plus a request bucket shared by every device on the same Wi-Fi)
+         were exhausted in real-device tests (POST "Failed to fetch",
+         GET 429). When it does run it also carries fallback WebRTC
+         signaling (offer / answer / batched ICE), with traffic kept
+         minimal: streaming subscribe, batched candidates, throttled
+         publishes, long cooldowns after 429. */
       function b64urlEncode(bytes) {
         var bin = '';
         bytes.forEach(function (b) { bin += String.fromCharCode(b); });
@@ -1039,20 +1091,23 @@
       }
 
       function fallbackStart() {
-        if (!session || !window.fetch || !crypto.subtle || !window.RTCPeerConnection) {
-          log('HTTPS中継経路は使えません（fetch/crypto/WebRTC不足）', 'err');
+        if (!session || !crypto.subtle) {
+          log('中継経路は使えません（crypto不足）', 'err');
           return;
         }
         var fb = {
           myId: randomId(), topic: null, key: null,
-          peers: new Map(), presence: new Map(), seen: new Set(),
+          mqttTopicState: null, mqttTopicMsg: null, brokers: [],
+          peers: new Map(), presence: new Map(), seen: new Set(), msgSeen: new Set(),
           since: Math.floor(Date.now() / 1000) - 30, lastMessageId: null,
           pollOk: false, pollError: false, stopped: false,
           mode: 'stream', streamFailures: 0, abort: null, reconnectTimer: null,
-          publishChain: Promise.resolve(), publishCount: 0,
+          publishChain: Promise.resolve(), publishCount: 0, mqttPublishCount: 0,
+          ntfyStarted: false, ntfyTimer: null, ntfyCooldownUntil: 0, ntfyLastByKind: {},
           helloTimer: null, lastHelloAt: 0,
           stateTimer: null, pendingState: null, lastStatePublishAt: 0,
-          helloResponseAt: new Map(), ackSentAt: 0
+          mqttStateTimer: null, pendingMqttState: null, lastMqttStatePublishAt: 0,
+          helloResponseAt: new Map(), ackSentAt: 0, lastAckSeq: 0
         };
         session.fallback = fb;
         Promise.all([
@@ -1063,33 +1118,67 @@
             })
         ]).then(function (results) {
           if (!session || session.fallback !== fb) return;
-          fb.topic = 'mjscore-' + results[0].slice(0, 32);
+          var hash = results[0].slice(0, 32);
+          fb.topic = 'mjscore-' + hash;
+          fb.mqttTopicState = 'mjscore-' + hash + '/state';
+          fb.mqttTopicMsg = 'mjscore-' + hash + '/msg';
           fb.key = results[1];
-          log('HTTPS中継経路（ntfy.sh）を開始しました。直接接続できない場合もここ経由で点数を同期します');
-          fallbackSubscribe(fb);
+          log('中継経路（公開MQTTブローカー ' + MQTT_BROKERS.length + '本）を開始しました。点数表は暗号化して配信され、途中参加でも最新を受け取れます');
+          mqttStart(fb);
+          scheduleNtfyCheck(fb, 8000);
           if (session.role === 'guest') {
             sendHello(fb);
-            // Retry until the first scoreboard arrives, then drop to a
-            // sparse presence heartbeat to stay within ntfy.sh limits.
             fb.helloTimer = setInterval(function () {
               if (!session || session.fallback !== fb || fb.stopped) return;
-              var interval = session.gotState ? 180000 : 12000;
+              var interval = session.gotState ? 60000 : 10000;
               if (Date.now() - fb.lastHelloAt >= interval) sendHello(fb);
             }, 3000);
           } else {
-            fallbackPublish(fb, { kind: 'host-here', to: '*', name: session.displayName });
+            relayPublish(fb, { kind: 'host-here', to: '*', name: session.displayName });
             fb.helloTimer = setInterval(function () {
               if (!session || session.fallback !== fb || fb.stopped) return;
-              fallbackPublish(fb, { kind: 'host-here', to: '*', name: session.displayName });
-            }, 180000);
+              relayPublish(fb, { kind: 'host-here', to: '*', name: session.displayName });
+              // Periodic state republish: some public brokers disable
+              // retained delivery, so late joiners are guaranteed the
+              // latest scoreboard by this plus the hello response.
+              if (session.lastStatePayload) relayPublishState(session.lastStatePayload);
+            }, 30000);
+            // Publish the current scoreboard retained right away so guests
+            // (including late joiners) receive it without waiting for an edit.
+            sendState(null);
           }
         }).catch(function (err) {
-          log('HTTPS中継経路の初期化に失敗: ' + (err && err.message), 'err');
+          log('中継経路の初期化に失敗: ' + (err && err.message), 'err');
         });
       }
       function sendHello(fb) {
         fb.lastHelloAt = Date.now();
-        fallbackPublish(fb, { kind: 'hello', to: '*', name: session.displayName });
+        relayPublish(fb, { kind: 'hello', to: '*', name: session.displayName });
+      }
+      // ntfy.sh only starts when MQTT is unreachable, to avoid burning its
+      // per-IP quota while the primary path is healthy.
+      function scheduleNtfyCheck(fb, delay) {
+        if (fb.stopped || fb.ntfyStarted) return;
+        if (fb.ntfyTimer) clearTimeout(fb.ntfyTimer);
+        fb.ntfyTimer = setTimeout(function () {
+          fb.ntfyTimer = null;
+          if (fb.stopped || fb.ntfyStarted || !session || session.fallback !== fb) return;
+          if (mqttConnectedCount(fb) === 0) {
+            startNtfy(fb, 'MQTTブローカーに接続できないため');
+          }
+        }, delay);
+      }
+      function startNtfy(fb, reason) {
+        if (fb.stopped || fb.ntfyStarted) return;
+        fb.ntfyStarted = true;
+        log('予備の中継経路（ntfy.sh HTTPS）を開始しました（' + reason + '）。レート制限回避のため送信は最小限にします');
+        fallbackSubscribe(fb);
+        if (session && session.role === 'guest') {
+          sendHello(fb);
+        } else if (session) {
+          relayPublish(fb, { kind: 'host-here', to: '*', name: session.displayName });
+          if (session.lastStatePayload) relayPublishState(session.lastStatePayload);
+        }
       }
 
       function fallbackStop() {
@@ -1098,8 +1187,27 @@
         fb.stopped = true;
         if (fb.helloTimer) clearInterval(fb.helloTimer);
         if (fb.stateTimer) clearTimeout(fb.stateTimer);
+        if (fb.mqttStateTimer) clearTimeout(fb.mqttStateTimer);
+        if (fb.ntfyTimer) clearTimeout(fb.ntfyTimer);
         if (fb.reconnectTimer) clearTimeout(fb.reconnectTimer);
         if (fb.abort) { try { fb.abort.abort(); } catch (e) {} }
+        // Clear the retained scoreboard so it does not linger on public
+        // brokers after the host leaves.
+        if (session.role === 'host' && fb.mqttTopicState) {
+          mqttPublishBody(fb, fb.mqttTopicState, '', { retain: true, qos: 1 });
+        }
+        var sockets = fb.brokers.map(function (b) { return b.ws; }).filter(Boolean);
+        fb.brokers.forEach(function (broker) {
+          if (broker.reconnectTimer) clearTimeout(broker.reconnectTimer);
+          if (broker.pinger) clearInterval(broker.pinger);
+          if (broker.ws && broker.state === 'open') {
+            try { broker.ws.send(new Uint8Array([0xE0, 0x00])); } catch (e) {}
+          }
+          broker.state = 'closed';
+        });
+        setTimeout(function () {
+          sockets.forEach(function (ws) { try { ws.close(); } catch (e) {} });
+        }, 200);
         fb.peers.forEach(function (peer) {
           if (peer.candidateTimer) clearTimeout(peer.candidateTimer);
           try { peer.pc && peer.pc.close(); } catch (e) {}
@@ -1108,37 +1216,286 @@
         session.fallback = null;
       }
 
-      function fallbackPublish(fb, msg) {
+      // Publish one relay message: MQTT to all connected brokers (state
+      // retained), plus ntfy.sh when the backup path is running and the
+      // per-kind gate allows it. opts.via: 'mqtt' | 'ntfy' | both.
+      function relayPublish(fb, msg, opts) {
+        opts = opts || {};
         msg.from = fb.myId;
         msg.at = Date.now();
+        if (!msg.mid) msg.mid = randomId();
+        var viaMqtt = opts.via !== 'ntfy';
+        var viaNtfy = opts.via !== 'mqtt' && !opts.onlyBroker;
         fb.publishChain = fb.publishChain.then(function () {
-          if (fb.stopped || !fb.topic) return;
+          if (fb.stopped || !fb.key) return;
           var iv = new Uint8Array(12);
           crypto.getRandomValues(iv);
           return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, fb.key,
             new TextEncoder().encode(JSON.stringify(msg)))
             .then(function (cipher) {
               var body = b64urlEncode(iv) + '.' + b64urlEncode(new Uint8Array(cipher));
-              return fetch('https://ntfy.sh/' + fb.topic, { method: 'POST', body: body });
-            })
-            .then(function (res) {
-              if (!res.ok) throw new Error('ntfy POST status ' + res.status);
-              fb.publishCount += 1;
+              if (viaMqtt && fb.mqttTopicMsg) {
+                var isState = msg.kind === 'state';
+                var sent = mqttPublishBody(fb,
+                  isState ? fb.mqttTopicState : fb.mqttTopicMsg, body,
+                  { retain: isState, qos: isState ? 1 : 0, onlyBroker: opts.onlyBroker });
+                if (sent > 0) {
+                  fb.mqttPublishCount += 1;
+                  if (isState && session) session.statePublishedAt = Date.now();
+                }
+              }
+              if (viaNtfy && fb.ntfyStarted && ntfyGate(fb, msg, opts)) {
+                return ntfyPublishBody(fb, body);
+              }
             })
             .catch(function (err) {
-              var message = err && err.message ? err.message : String(err);
-              if (message.indexOf('429') >= 0) {
-                if (!fb.rateLimitLogged) {
-                  fb.rateLimitLogged = true;
-                  log('ntfy.sh送信がレート制限（429）に当たっています。間隔を空けて自動再試行します（無料枠は同一IPで250通/日・バースト制限あり）', 'err');
-                }
-              } else if (!fb.publishErrorLogged) {
-                fb.publishErrorLogged = true;
-                log('ntfy.shへの送信に失敗: ' + message, 'err');
-              }
+              log('中継メッセージの暗号化に失敗: ' + (err && err.message), 'err');
             });
         });
         return fb.publishChain;
+      }
+      function fallbackPublish(fb, msg) {
+        // WebRTC fallback signaling only travels over ntfy.sh; everything
+        // else uses MQTT first with ntfy as backup.
+        if (msg.kind === 'offer' || msg.kind === 'answer' || msg.kind === 'ice') {
+          return relayPublish(fb, msg, { via: 'ntfy' });
+        }
+        return relayPublish(fb, msg, {});
+      }
+      // Keep ntfy.sh traffic minimal: per-kind minimum intervals plus a
+      // long cooldown after any failure (its quota is per IP, shared by
+      // every device on the same Wi-Fi).
+      function ntfyGate(fb, msg, opts) {
+        if (Date.now() < fb.ntfyCooldownUntil && !opts.forceNtfy) return false;
+        var intervals = { hello: 20000, 'host-here': 180000, ack: 60000 };
+        var interval = intervals[msg.kind] || 0;
+        var last = fb.ntfyLastByKind[msg.kind] || 0;
+        if (interval && Date.now() - last < interval && !opts.forceNtfy) return false;
+        fb.ntfyLastByKind[msg.kind] = Date.now();
+        return true;
+      }
+      function ntfyPublishBody(fb, body) {
+        // text/plain keeps this a CORS "simple request" (no preflight).
+        return fetch('https://ntfy.sh/' + fb.topic, {
+          method: 'POST', body: body, mode: 'cors',
+          headers: { 'Content-Type': 'text/plain' }
+        }).then(function (res) {
+          if (!res.ok) {
+            var retryAfter = Number(res.headers.get('Retry-After')) || 0;
+            var err = new Error('ntfy POST status ' + res.status);
+            err.retryAfter = retryAfter;
+            throw err;
+          }
+          fb.publishCount += 1;
+        }).catch(function (err) {
+          var message = err && err.message ? err.message : String(err);
+          var cooldown = Math.max(60000, (err && err.retryAfter ? err.retryAfter * 1000 : 0));
+          fb.ntfyCooldownUntil = Date.now() + cooldown;
+          if (message.indexOf('429') >= 0) {
+            if (!fb.rateLimitLogged) {
+              fb.rateLimitLogged = true;
+              log('ntfy.sh送信がレート制限（429）に当たっています。' + Math.round(cooldown / 1000) +
+                '秒間送信を止めます（無料枠は同一IPで250通/日・バースト制限あり）。MQTT中継が主経路なので同期への影響は限定的です', 'err');
+            }
+          } else if (!fb.publishErrorLogged) {
+            fb.publishErrorLogged = true;
+            log('ntfy.shへの送信に失敗: ' + message +
+              (message.indexOf('Failed to fetch') >= 0
+                ? '（429時にCORSヘッダが返らずFailed to fetchになる場合があります。広告ブロッカーや回線遮断も候補です。' +
+                  Math.round(cooldown / 1000) + '秒間送信を止めます）'
+                : ''), 'err');
+          }
+        });
+      }
+
+      /* ---------- MQTT client (3.1.1 over WebSocket, minimal) ---------- */
+      function mqttRemainingLength(n) {
+        var out = [];
+        do {
+          var b = n % 128;
+          n = Math.floor(n / 128);
+          if (n > 0) b |= 128;
+          out.push(b);
+        } while (n > 0);
+        return out;
+      }
+      function mqttUtf8(str) { return Array.from(new TextEncoder().encode(str)); }
+      function mqttStringField(str) {
+        var b = mqttUtf8(str);
+        return [b.length >> 8, b.length & 255].concat(b);
+      }
+      function mqttPacket(headerByte, bodyBytes) {
+        return new Uint8Array([headerByte].concat(mqttRemainingLength(bodyBytes.length), bodyBytes));
+      }
+      function mqttConnectedCount(fb) {
+        if (!fb) return 0;
+        return fb.brokers.filter(function (b) { return b.state === 'open'; }).length;
+      }
+      function mqttStart(fb) {
+        fb.brokers = MQTT_BROKERS.map(function (def) {
+          return { url: def.url, label: def.label, ws: null, state: 'connecting',
+                   attempt: 0, packetId: 0, pinger: null, reconnectTimer: null,
+                   buffer: new Uint8Array(0), everOpen: false, lastPacketAt: 0 };
+        });
+        fb.brokers.forEach(function (broker) { mqttConnectBroker(fb, broker); });
+      }
+      function mqttConnectBroker(fb, broker) {
+        if (fb.stopped || !session || session.fallback !== fb) return;
+        broker.state = 'connecting';
+        broker.buffer = new Uint8Array(0);
+        var ws;
+        try {
+          ws = new WebSocket(broker.url, 'mqtt');
+        } catch (e) {
+          mqttBrokerDown(fb, broker, false);
+          return;
+        }
+        broker.ws = ws;
+        ws.binaryType = 'arraybuffer';
+        ws.onopen = function () {
+          var clientId = 'mj-' + randomId().slice(0, 12);
+          var body = mqttStringField('MQTT').concat([4, 0x02, 0, 60], mqttStringField(clientId));
+          try { ws.send(mqttPacket(0x10, body)); } catch (e) {}
+        };
+        ws.onmessage = function (ev) {
+          broker.lastPacketAt = Date.now();
+          var chunk = new Uint8Array(ev.data);
+          var merged = new Uint8Array(broker.buffer.length + chunk.length);
+          merged.set(broker.buffer); merged.set(chunk, broker.buffer.length);
+          broker.buffer = merged;
+          mqttDrainBuffer(fb, broker);
+        };
+        ws.onerror = function () { /* onclose follows */ };
+        ws.onclose = function () {
+          if (broker.ws !== ws) return;
+          var wasOpen = broker.state === 'open';
+          mqttBrokerDown(fb, broker, wasOpen);
+        };
+      }
+      function mqttBrokerDown(fb, broker, wasOpen) {
+        if (broker.pinger) { clearInterval(broker.pinger); broker.pinger = null; }
+        broker.state = 'closed';
+        broker.ws = null;
+        if (fb.stopped || !session || session.fallback !== fb) return;
+        if (wasOpen) log('MQTTブローカー切断: ' + broker.label + '（自動で再接続します。他のブローカー経由の同期は続きます）');
+        var delay = Math.min(30000, 2000 * Math.pow(2, broker.attempt)) + Math.floor(Math.random() * 1000);
+        broker.attempt += 1;
+        if (broker.reconnectTimer) clearTimeout(broker.reconnectTimer);
+        broker.reconnectTimer = setTimeout(function () {
+          broker.reconnectTimer = null;
+          mqttConnectBroker(fb, broker);
+        }, delay);
+        if (mqttConnectedCount(fb) === 0) scheduleNtfyCheck(fb, 15000);
+        updateSessionStatus();
+      }
+      function mqttDrainBuffer(fb, broker) {
+        for (;;) {
+          var buf = broker.buffer;
+          if (buf.length < 2) return;
+          var multiplier = 1, remaining = 0, idx = 1, digit;
+          do {
+            if (idx >= buf.length) return;
+            digit = buf[idx++];
+            remaining += (digit & 127) * multiplier;
+            multiplier *= 128;
+          } while (digit & 128);
+          if (buf.length < idx + remaining) return;
+          var packet = buf.slice(0, idx + remaining);
+          broker.buffer = buf.slice(idx + remaining);
+          mqttHandlePacket(fb, broker, packet, idx);
+        }
+      }
+      function mqttHandlePacket(fb, broker, packet, headerLen) {
+        var type = packet[0] >> 4;
+        var flags = packet[0] & 15;
+        if (type === 2) { // CONNACK
+          var rc = packet[headerLen + 1];
+          if (rc !== 0) {
+            log('MQTTブローカー接続拒否: ' + broker.label + '（コード ' + rc + '）', 'err');
+            try { broker.ws.close(); } catch (e) {}
+            return;
+          }
+          broker.state = 'open';
+          broker.attempt = 0;
+          broker.lastPacketAt = Date.now();
+          var first = !broker.everOpen;
+          broker.everOpen = true;
+          // Subscribe: guests get the retained state + messages; the host
+          // only needs messages (hello / ack / ping).
+          var topics = session && session.role === 'guest'
+            ? [[fb.mqttTopicState, 1], [fb.mqttTopicMsg, 0]]
+            : [[fb.mqttTopicMsg, 0]];
+          broker.packetId = (broker.packetId + 1) % 65535;
+          var body = [broker.packetId >> 8, broker.packetId & 255];
+          topics.forEach(function (t) { body = body.concat(mqttStringField(t[0]), [t[1]]); });
+          try { broker.ws.send(mqttPacket(0x82, body)); } catch (e) {}
+          if (broker.pinger) clearInterval(broker.pinger);
+          broker.pinger = setInterval(function () {
+            if (broker.state !== 'open' || !broker.ws) return;
+            if (Date.now() - broker.lastPacketAt > 75000) {
+              try { broker.ws.close(); } catch (e) {}
+              return;
+            }
+            try { broker.ws.send(new Uint8Array([0xC0, 0x00])); } catch (e) {}
+          }, 30000);
+          log('MQTTブローカー接続OK: ' + broker.label + '（' + mqttConnectedCount(fb) + '/' +
+            MQTT_BROKERS.length + '本' + (first ? '' : '・再接続') + '）', 'good');
+          mqttOnBrokerReady(fb, broker);
+          updateSessionStatus();
+        } else if (type === 3) { // PUBLISH
+          var qos = (flags >> 1) & 3;
+          var topicLen = (packet[headerLen] << 8) | packet[headerLen + 1];
+          var off = headerLen + 2 + topicLen;
+          if (qos > 0) {
+            var pid = (packet[off] << 8) | packet[off + 1];
+            off += 2;
+            if (qos === 1 && broker.ws) {
+              try { broker.ws.send(new Uint8Array([0x40, 0x02, pid >> 8, pid & 255])); } catch (e) {}
+            }
+          }
+          var text = new TextDecoder().decode(packet.slice(off));
+          if (text) fallbackDecrypt(fb, text);
+        }
+        // PUBACK / SUBACK / PINGRESP need no handling.
+      }
+      function mqttOnBrokerReady(fb, broker) {
+        if (!session) return;
+        if (session.role === 'host') {
+          if (fb.pendingMqttState) {
+            flushMqttState(fb);
+          } else if (session.lastStatePayload) {
+            // Refresh this broker's retained copy with the latest state.
+            relayPublish(fb, { kind: 'state', to: '*', name: session.displayName,
+              payload: session.lastStatePayload }, { via: 'mqtt', onlyBroker: broker });
+          }
+          relayPublish(fb, { kind: 'host-here', to: '*', name: session.displayName },
+            { via: 'mqtt', onlyBroker: broker });
+        } else {
+          fb.lastHelloAt = Date.now();
+          relayPublish(fb, { kind: 'hello', to: '*', name: session.displayName },
+            { via: 'mqtt', onlyBroker: broker });
+        }
+      }
+      function mqttPublishBody(fb, topic, body, opts) {
+        opts = opts || {};
+        var count = 0;
+        fb.brokers.forEach(function (broker) {
+          if (broker.state !== 'open' || !broker.ws) return;
+          if (opts.onlyBroker && broker !== opts.onlyBroker) return;
+          var qos = opts.qos || 0;
+          var header = 0x30 | (qos << 1) | (opts.retain ? 1 : 0);
+          var bytes = mqttStringField(topic);
+          if (qos > 0) {
+            broker.packetId = (broker.packetId + 1) % 65535;
+            bytes = bytes.concat([broker.packetId >> 8, broker.packetId & 255]);
+          }
+          bytes = bytes.concat(mqttUtf8(body));
+          try {
+            broker.ws.send(mqttPacket(header, bytes));
+            count += 1;
+          } catch (e) {}
+        });
+        return count;
       }
 
       function fallbackEnvelope(fb, line) {
@@ -1156,7 +1513,7 @@
       function fallbackSubscribeOk(fb) {
         if (!fb.pollOk) {
           fb.pollOk = true; fb.pollError = false; fb.streamFailures = 0;
-          log('ntfy.sh接続OK（HTTPS中継経路が使えます・' +
+          log('ntfy.sh接続OK（予備のHTTPS中継が使えます・' +
             (fb.mode === 'poll' ? 'ポーリング' : 'ストリーミング') + '）', 'good');
         }
       }
@@ -1213,7 +1570,8 @@
             log('ストリーミング受信が使えないため、ポーリング受信に切り替えます（反映まで最大6秒ほど）');
             fallbackScheduleReconnect(fb, 1000);
           } else {
-            fallbackScheduleReconnect(fb, rateLimited ? 20000 : 4000);
+            if (rateLimited) fb.ntfyCooldownUntil = Date.now() + 60000;
+            fallbackScheduleReconnect(fb, rateLimited ? 60000 : 10000);
           }
         });
       }
@@ -1228,7 +1586,7 @@
           if (fb.stopped) return;
           fallbackSubscribeOk(fb);
           text.split('\n').forEach(function (line) { fallbackEnvelope(fb, line); });
-          fallbackScheduleReconnect(fb, 6000);
+          fallbackScheduleReconnect(fb, 10000);
         }).catch(function (err) {
           if (fb.stopped) return;
           var message = err && err.message ? err.message : String(err);
@@ -1238,35 +1596,74 @@
             log('ntfy.shポーリングに失敗: ' + message +
               (message.indexOf('429') >= 0 ? '（レート制限。間隔を空けて再試行します）' : ''), 'err');
           }
-          fallbackScheduleReconnect(fb, message.indexOf('429') >= 0 ? 20000 : 10000);
+          if (message.indexOf('429') >= 0) fb.ntfyCooldownUntil = Date.now() + 60000;
+          fallbackScheduleReconnect(fb, message.indexOf('429') >= 0 ? 60000 : 15000);
         });
       }
 
-      // Host -> relay scoreboard publish, throttled to one message per
-      // 2.5s with a trailing send of the latest state, so tapping score
-      // buttons cannot burn the ntfy.sh daily quota.
+      // Host -> relay scoreboard publish. MQTT retained goes out quickly
+      // (600ms coalescing); the ntfy.sh copy (backup path only) is
+      // throttled to one message per 2.5s to protect its quota.
       function relayPublishState(payload) {
-        if (!session || session.role !== 'host' || !session.fallback) return false;
+        if (!session || session.role !== 'host') return false;
+        session.lastStatePayload = payload;
         var fb = session.fallback;
-        fb.pendingState = payload;
-        var wait = 2500 - (Date.now() - fb.lastStatePublishAt);
-        if (wait <= 0) {
-          flushRelayState(fb);
-        } else if (!fb.stateTimer) {
-          fb.stateTimer = setTimeout(function () {
-            fb.stateTimer = null;
+        if (!fb || !fb.key) {
+          session.pendingRelayState = payload;
+          return true;
+        }
+        fb.pendingMqttState = payload;
+        var waitMqtt = 600 - (Date.now() - fb.lastMqttStatePublishAt);
+        if (waitMqtt <= 0) {
+          flushMqttState(fb);
+        } else if (!fb.mqttStateTimer) {
+          fb.mqttStateTimer = setTimeout(function () {
+            fb.mqttStateTimer = null;
+            flushMqttState(fb);
+          }, waitMqtt);
+        }
+        if (fb.ntfyStarted) {
+          fb.pendingState = payload;
+          var wait = 2500 - (Date.now() - fb.lastStatePublishAt);
+          if (wait <= 0) {
             flushRelayState(fb);
-          }, wait);
+          } else if (!fb.stateTimer) {
+            fb.stateTimer = setTimeout(function () {
+              fb.stateTimer = null;
+              flushRelayState(fb);
+            }, wait);
+          }
         }
         return true;
       }
+      function flushMqttState(fb) {
+        if (!fb.pendingMqttState || fb.stopped) return;
+        if (mqttConnectedCount(fb) === 0) return; // broker-ready will flush
+        var payload = fb.pendingMqttState;
+        fb.pendingMqttState = null;
+        fb.lastMqttStatePublishAt = Date.now();
+        relayPublish(fb, { kind: 'state', to: '*', name: session.displayName, payload: payload },
+          { via: 'mqtt' });
+        refreshPeerStepAfterRelay();
+      }
       function flushRelayState(fb) {
         if (!fb.pendingState || fb.stopped) return;
+        var cooldownWait = fb.ntfyCooldownUntil - Date.now();
+        if (cooldownWait > 0) {
+          if (!fb.stateTimer) {
+            fb.stateTimer = setTimeout(function () {
+              fb.stateTimer = null;
+              flushRelayState(fb);
+            }, cooldownWait + 500);
+          }
+          return;
+        }
         var payload = fb.pendingState;
         fb.pendingState = null;
         fb.lastStatePublishAt = Date.now();
         if (session) session.relayStateSentAt = Date.now();
-        fallbackPublish(fb, { kind: 'state', to: '*', name: session.displayName, payload: payload });
+        relayPublish(fb, { kind: 'state', to: '*', name: session.displayName, payload: payload },
+          { via: 'ntfy' });
         refreshPeerStepAfterRelay();
       }
 
@@ -1279,6 +1676,11 @@
           .then(function (plain) {
             var msg = JSON.parse(new TextDecoder().decode(plain));
             if (!msg || msg.from === fb.myId) return;
+            if (msg.mid) {
+              if (fb.msgSeen.has(msg.mid)) return;
+              fb.msgSeen.add(msg.mid);
+              if (fb.msgSeen.size > 600) fb.msgSeen = new Set(Array.from(fb.msgSeen).slice(-300));
+            }
             if (msg.to !== '*' && msg.to !== fb.myId) return;
             fallbackHandle(fb, msg);
           })
@@ -1331,7 +1733,7 @@
               log('相手のICE候補を1件も受信していません。候補交換（シグナリング）側の問題の可能性があります', 'err');
             }
             logIceFailureHints(peer);
-            markIceFailed('相手は見つかりましたが直接つながれませんでした（下記ログ参照）');
+            markIceFailed('直接接続（P2P）は開いていません。中継経路で同期します');
           }
           if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
             logSelectedPair(pc, peer);
@@ -1370,7 +1772,7 @@
           'NATヘアピン不可・PCファイアウォールのUDP遮断があると直接接続は失敗します。' +
           (hasRelay ? 'relay候補はありましたが中継でもつながりませんでした。'
                     : 'relay候補がないためTURN中継も使えていません。') +
-          '点数はHTTPS中継経由で同期を続けます', 'err');
+          '点数は中継経由で同期を続けます');
       }
       function logSelectedPair(pc, peer) {
         if (!pc.getStats) return;
@@ -1400,7 +1802,7 @@
         peer.dc = dc;
         dc.onopen = function () {
           peer.open = true;
-          markPeerConnected('HTTPS中継経路のシグナリングでWebRTC DataChannelが開きました（相手 ' + peer.name + '）');
+          markPeerConnected('中継シグナリング経由でWebRTC DataChannelが開きました（相手 ' + peer.name + '）');
           log('代替経路でP2P接続しました（相手 ' + peer.name + '）', 'good');
           session.profiles.set('fb:' + peer.id, { name: peer.name, role: peer.role });
           dc.send(JSON.stringify({ type: 'profile', name: session.displayName, role: session.role }));
@@ -1457,14 +1859,18 @@
           if (session.role !== 'host') return;
           notePresence(fb, msg.from, msg.name, 'guest');
           session.relayGuestSeenAt = Date.now();
-          markDiscovered('HTTPS中継経路で参加者「' + (msg.name || '') + '」の参加表明を受信');
+          markDiscovered('中継経路で参加者「' + (msg.name || '') + '」の参加表明を受信');
           // Answer with the current scoreboard over the relay channel
           // (throttled per guest), so the guest syncs even if ICE fails.
           var lastResponse = fb.helloResponseAt.get(msg.from) || 0;
-          if (Date.now() - lastResponse > 15000) {
+          if (Date.now() - lastResponse > 10000) {
             fb.helloResponseAt.set(msg.from, Date.now());
             sendState(null);
           }
+          // Fallback WebRTC signaling only runs over the ntfy.sh backup
+          // path; with MQTT healthy, relay sync is the main path and P2P
+          // is attempted via Nostr signaling only.
+          if (!fb.ntfyStarted) return;
           var existing = fb.peers.get(msg.from);
           if (existing && existing.open) return;
           if (existing && existing.offerSentAt && Date.now() - existing.offerSentAt < 8000) return;
@@ -1493,16 +1899,17 @@
         } else if (msg.kind === 'host-here') {
           if (session.role !== 'guest') return;
           notePresence(fb, msg.from, msg.name, 'host');
-          markDiscovered('HTTPS中継経路でホスト「' + (msg.name || '') + '」の存在を確認');
+          markDiscovered('中継経路でホスト「' + (msg.name || '') + '」の存在を確認');
         } else if (msg.kind === 'state') {
           if (session.role !== 'guest') return;
           notePresence(fb, msg.from, msg.name, 'host');
-          markDiscovered('HTTPS中継経路でホスト「' + (msg.name || '') + '」から点数表を受信');
+          markDiscovered('中継経路でホスト「' + (msg.name || '') + '」から点数表を受信');
           session.gotStateViaRelay = true;
           handleStatePayload(msg.payload, function (seq) {
-            // Ack sparingly (first time, then at most every 30s) to stay
-            // within the ntfy.sh publish quota.
-            if (Date.now() - fb.ackSentAt > 30000) {
+            // Ack each new sequence once (MQTT has no quota; the ntfy.sh
+            // copy is additionally gated inside relayPublish).
+            if (seq !== fb.lastAckSeq || Date.now() - fb.ackSentAt > 60000) {
+              fb.lastAckSeq = seq;
               fb.ackSentAt = Date.now();
               fallbackPublish(fb, { kind: 'ack', to: msg.from, seq: seq });
             }
@@ -1523,7 +1930,7 @@
         } else if (msg.kind === 'offer') {
           if (session.role !== 'guest') return;
           notePresence(fb, msg.from, msg.name, 'host');
-          markDiscovered('HTTPS中継経路でホストから接続オファーを受信');
+          markDiscovered('中継経路でホストから接続オファーを受信');
           var existingGuest = fb.peers.get(msg.from);
           if (existingGuest && existingGuest.open) return;
           if (existingGuest && (existingGuest.iceFailedAt ||
@@ -1550,7 +1957,7 @@
           if (session.role !== 'host') return;
           var hpeer = fb.peers.get(msg.from);
           if (!hpeer) return;
-          markDiscovered('HTTPS中継経路で参加者から接続アンサーを受信');
+          markDiscovered('中継経路で参加者から接続アンサーを受信');
           hpeer.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).then(function () {
             hpeer.remoteSet = true;
             hpeer.pendingCandidates.forEach(function (c) { hpeer.pc.addIceCandidate(c).catch(function () {}); });
@@ -1676,7 +2083,8 @@
         setStep(els.stepDiscover, els.stepDiscoverDetail, 'busy',
           role === 'host' ? '参加者の参加表明を待っています' : 'ホストの参加表明を待っています');
         setStep(els.stepPeer, els.stepPeerDetail, 'busy',
-          role === 'host' ? '参加者の接続を待っています' : 'ホストを探しています');
+          role === 'host' ? '参加者が来たら直接接続を試みます（開かなくても中継で同期）'
+                          : 'ホストと直接接続を試みます（開かなくても中継で同期）');
         setStep(els.stepData, els.stepDataDetail, 'pending', '点数表が届く／相手に届くと完了');
 
         // Mint time-limited TURN credentials first (async HMAC), then join.
@@ -1705,7 +2113,9 @@
           startedAt: Date.now(), relayOk: false, relayEverOpen: false, relayOpen: 0,
           relayBlockLogged: false, discovered: false, gotState: false,
           iceFailed: false, gotStateViaRelay: false, ackViaRelay: false,
-          relayGuestSeenAt: 0, relayStateSentAt: 0,
+          relayGuestSeenAt: 0, relayStateSentAt: 0, statePublishedAt: 0,
+          lastStatePayload: null, pendingRelayState: null,
+          mqttOpen: 0, anyRelayEverOpen: false,
           diagCandidates: '', diagPair: '',
           fallback: null, pingWaiter: null,
           profile: null, scoreAction: null, ackAction: null, requestAction: null
@@ -1713,7 +2123,7 @@
         if (turnServers.length) {
           log('TURN資格情報を生成しました（' + TURN_HOST + '・時限認証）。割当が取れるかはICEプローブで確認します');
         } else {
-          log('TURN資格情報を生成できませんでした。直接接続できない場合はHTTPS中継で同期します', 'err');
+          log('TURN資格情報を生成できませんでした。P2Pが開かなくても中継経路で同期します');
         }
 
         session.profile = room.makeUserState('profile', { name: displayName, role: role });
@@ -1726,13 +2136,13 @@
           var message = err && err.message ? err.message : String(err);
           log('接続エラー [' + codeText + '] ' + message, 'err');
           if (codeText === 'peer-connect-failed') {
-            markDiscovered('相手は発見できましたが、SDP交換後のICE接続に失敗しました');
-            log('ICE接続失敗（Nostr経路）。同じWi-FiでもAP分離（プライバシーセパレーター）・mDNS名の解決失敗・NATヘアピン不可・PCファイアウォールのUDP遮断で起こります。候補内訳はICEプローブと代替経路ログを確認してください', 'err');
-            markIceFailed('相手は見つかりましたが直接つながれませんでした（AP分離/mDNS解決失敗/ファイアウォール/NAT。TURN割当の有無はICEプローブ参照）');
+            markDiscovered('相手を発見しました（直接接続は開いていません）');
+            log('直接接続（P2P）は開きませんでした。同じWi-FiでもAP分離（プライバシーセパレーター）・mDNS名の解決失敗・NATヘアピン不可・PCファイアウォールのUDP遮断で起こります。中継経路で同期するので問題ありません');
+            markIceFailed('直接接続（P2P）は開いていません。中継経路で同期します');
           } else if (codeText === 'relay-failed') {
             setStep(els.stepRelay, els.stepRelayDetail, 'error',
               '全リレーへの接続に失敗しました。外部WebSocketがこの表示環境（CSP/サンドボックス）で遮断されている可能性が高いです');
-            log('全リレー失敗。WebSocket経路はこの環境で使えない可能性が高いので、HTTPS中継経路の成否を確認してください', 'err');
+            log('Nostrリレー全滅。P2Pの仲介は使えませんが、MQTT中継経路の成否を確認してください', 'err');
           } else if (codeText === 'decrypt-failed') {
             markDiscovered('相手の接続情報は届きましたが復号できませんでした');
             log('復号失敗。部屋コードが相手と一致していない可能性があります', 'err');
@@ -1755,8 +2165,8 @@
           renderParticipants();
           if (session && Object.keys(session.room.getPeers()).length === 0 && fallbackOpenCount() === 0) {
             if (relaySyncActive()) {
-              setStep(els.stepPeer, els.stepPeerDetail, 'warn',
-                '直接接続は切れましたが、HTTPS中継経由で点数を同期しています（反映まで数秒）');
+              setStep(els.stepPeer, els.stepPeerDetail, 'ok',
+                '直接接続は切れましたが、中継経由で同期中です（問題ありません）');
             } else {
               setStep(els.stepPeer, els.stepPeerDetail, 'busy',
                 session.role === 'host' ? '参加者の接続を待っています' : 'ホストとの接続が切れました。再接続を待っています');
@@ -1876,27 +2286,35 @@
           var peerCount = Object.keys(session.room.getPeers()).length + fallbackOpenCount();
           if (peerCount > 0) return;
           if (relaySyncActive()) {
-            log('20秒経過: 直接接続はまだ開いていませんが、HTTPS中継経由で点数を同期しています');
+            log('20秒経過: 直接接続は開いていませんが、中継経由で点数を同期しています（正常です）');
             updateSessionStatus();
             return;
           }
-          if (session.role === 'guest' && session.gotState) return;
           var fb = session.fallback;
+          var mqttOk = fb && mqttConnectedCount(fb) > 0;
+          if (session.role === 'host') {
+            if (mqttOk) {
+              log('20秒経過: 参加者はまだ来ていませんが、点数表は中継へ配信済みです。途中参加でも参加表明に応答して最新を送ります');
+            } else {
+              log('20秒経過の診断: 中継・リレーに接続できていません。外部接続が遮断されている環境の可能性があります（自動再接続を続けます）', 'err');
+              setStep(els.stepRelay, els.stepRelayDetail, 'warn',
+                '中継・シグナリングに接続できていません（外部接続遮断の可能性）。自動で再接続を続けます');
+            }
+            updateSessionStatus();
+            return;
+          }
+          if (session.gotState) { updateSessionStatus(); return; }
           var diagnosis;
-          if (!session.relayEverOpen && !(fb && fb.pollOk)) {
-            diagnosis = 'リレーにもHTTPS中継経路にもつながっていません。この表示環境（Museのiframe/CSP等）で外部接続が遮断されている可能性が濃厚です。同じHTMLを外部に置く（Cloudflare Pages等）と通るはずです';
-          } else if (!session.relayEverOpen && fb && fb.pollOk) {
-            diagnosis = 'WebSocketは遮断されていますがHTTPS中継経路は通っています。相手が見つからないのは、ホスト側がまだ開いていない／コード不一致の可能性';
+          if (!session.anyRelayEverOpen && !(fb && fb.pollOk)) {
+            diagnosis = '中継にもリレーにもつながっていません。この表示環境で外部接続が遮断されている可能性が濃厚です。同じHTMLを外部に置く（GitHub Pages等）と通るはずです';
+          } else if (mqttOk) {
+            diagnosis = '中継には接続済みですが点数表がまだ届いていません。ホストが部屋を開いているか、部屋コードが合っているか確認してください（ホストが開いていれば参加表明への応答で最新の点数表が届きます）';
           } else if (!session.discovered) {
             diagnosis = 'シグナリングにはつながっていますが相手が見つかりません。コードの入力ミス、または相手が部屋を開いていない可能性';
           } else {
-            diagnosis = '相手は発見できましたがP2P接続（ICE）が開いていません。同じWi-FiでもAP分離・mDNS解決失敗・ファイアウォールで起こります。HTTPS中継経由の同期を待っています';
+            diagnosis = '相手は発見できましたが点数表がまだ届いていません。中継経由の同期を待っています';
           }
-          if (!session.discovered) {
-            setStep(els.stepDiscover, els.stepDiscoverDetail, 'warn', diagnosis + '（待機は続けます）');
-          } else if (!session.iceFailed) {
-            setStep(els.stepPeer, els.stepPeerDetail, 'warn', diagnosis + '（待機は続けます）');
-          }
+          setStep(els.stepData, els.stepDataDetail, 'warn', diagnosis + '（待機は続けます）');
           log('20秒経過の診断: ' + diagnosis, 'err');
           updateSessionStatus();
         }, 20000);
@@ -1913,15 +2331,18 @@
             if (now - p.lastSeen <= 420000) relayPeers += 1;
           });
         }
+        var mqttOk = session.fallback && mqttConnectedCount(session.fallback) > 0;
         if (session.role === 'host') {
           if (peers > 0) setStatus('共有中（P2P・相手 ' + peers + '人）', 'ok');
           else if (relaySyncActive()) setStatus('中継経由で共有中（相手 ' + Math.max(relayPeers, 1) + '人）', 'ok');
-          else if (session.discovered) setStatus('相手発見済み・接続試行中', 'busy');
-          else setStatus('部屋を開いています・参加者待ち', 'busy');
+          else if (session.discovered) setStatus('相手発見済み・中継同期中', 'busy');
+          else if (mqttOk) setStatus('部屋を開いています・参加者待ち（中継接続OK）', 'busy');
+          else setStatus('部屋を開いています・中継接続中…', 'busy');
         } else {
           if (session.gotState && peers > 0) setStatus('ホストと接続中（P2P）', 'ok');
           else if (session.gotState) setStatus('中継経由で受信中', 'ok');
           else if (peers > 0) setStatus('接続済み・点数表待ち', 'busy');
+          else if (mqttOk) setStatus('中継に接続済み・点数表待ち', 'busy');
           else if (session.discovered) setStatus('ホスト発見済み・接続試行中', 'busy');
           else setStatus('ホストを探しています…', 'busy');
         }
@@ -1946,7 +2367,7 @@
         els.resendBtn.classList.add('hidden');
         setStep(els.stepRelay, els.stepRelayDetail, 'pending', '部屋を開くと接続します');
         setStep(els.stepDiscover, els.stepDiscoverDetail, 'pending', 'リレー経由で相手の接続情報を受け取ると完了');
-        setStep(els.stepPeer, els.stepPeerDetail, 'pending', '相手端末との直接接続を待ちます');
+        setStep(els.stepPeer, els.stepPeerDetail, 'pending', '開けば高速。開かなくても中継経由で同期します');
         setStep(els.stepData, els.stepDataDetail, 'pending', '点数表が届く／相手に届くと完了');
         els.relayList.innerHTML = '<li>部屋を開くと各リレーへの接続状態を表示します</li>';
         setStatus('未接続', '');
@@ -1960,11 +2381,12 @@
         var peerIds = Object.keys(session.room.getPeers());
         if (session.role === 'guest' && session.hostPeerId) peerIds = [session.hostPeerId];
         if (!peerIds.length) {
-          if (fallbackOpenCount() > 0 || (session.fallback && session.fallback.presence.size > 0)) {
+          if (fallbackOpenCount() > 0 || (session.fallback &&
+              (session.fallback.presence.size > 0 || mqttConnectedCount(session.fallback) > 0))) {
             var pingId = randomId();
             var viaRelay = fallbackOpenCount() === 0;
             els.pingBtn.disabled = true;
-            log('Ping送信中（' + (viaRelay ? 'HTTPS中継経路' : '代替P2P経路') + '）…');
+            log('Ping送信中（' + (viaRelay ? '中継経路' : '代替P2P経路') + '）…');
             session.pingWaiter = {
               id: pingId, at: Date.now(),
               resolve: function (ms) {
@@ -1973,7 +2395,7 @@
                 log('Ping応答: ' + Math.round(ms) + 'ms' + (viaRelay ? '（中継経由）' : ''), 'good');
               }
             };
-            if (viaRelay) fallbackPublish(session.fallback, { kind: 'ping', to: '*', id: pingId });
+            if (viaRelay) relayPublish(session.fallback, { kind: 'ping', to: '*', id: pingId }, { forceNtfy: true });
             else fallbackSend({ type: 'ping', id: pingId }, null);
             setTimeout(function () {
               if (session && session.pingWaiter && session.pingWaiter.id === pingId) {
@@ -2091,7 +2513,8 @@
           '5 データ: ' + els.stepDataDetail.textContent,
           '候補サマリ: ' + ((session && session.diagCandidates) || '未取得') +
             (session && session.diagPair ? ' / 選択ペア ' + session.diagPair : ''),
-          '中継送信回数: ' + (session && session.fallback ? session.fallback.publishCount : 0) +
+          '中継送信回数: MQTT ' + (session && session.fallback ? session.fallback.mqttPublishCount : 0) +
+            '回 / ntfy.sh ' + (session && session.fallback ? session.fallback.publishCount : 0) +
             '回（ntfy.sh無料枠の目安: 同一IPで250通/日）',
           '--- リレー状態 ---',
           els.relayList.textContent.replace(/\s*\[/g, '\n[').trim(),
